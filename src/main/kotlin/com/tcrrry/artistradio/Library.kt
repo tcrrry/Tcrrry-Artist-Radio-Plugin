@@ -228,6 +228,12 @@ internal class Library(val loader: ClassLoader) {
     private val params by lazy { cls("p8d") }
     private val block by lazy { cls("wjj").getMethod("c") }
     private val from by lazy { info.getMethod("a", cls("com.apple.android.music.model.CollectionItemView")) }
+    private val likeStateConstants: Pair<Int, Int> by lazy {
+        runCatching {
+            val ls = cls("com.apple.android.music.model.LikeState")
+            ls.getField("LIKED").getInt(null) to ls.getField("DISLIKED").getInt(null)
+        }.getOrDefault(1 to 2)
+    }
 
     private val db: Any
         get() {
@@ -305,7 +311,7 @@ internal class Library(val loader: ClassLoader) {
         return art(o)
     }
 
-    private fun readTrack(o: Any): Track? {
+    private fun readTrack(o: Any, fromLibrary: Boolean = false): Track? {
         val name = value(o, "getArtistName").ifEmpty { value(o, "getSubTitle") }
         val title = value(o, "getTitle")
         if (name.isBlank() || title.isBlank()) return null
@@ -313,7 +319,16 @@ internal class Library(val loader: ClassLoader) {
             .map { value(o, it) }.firstOrNull(::valid) ?: ("n:" + norm(name))
         val id = sequenceOf("getSubscriptionStoreId", "getReportingAdamId", "getAssetAdamId", "getId")
             .map { value(o, it) }.firstOrNull(::valid) ?: ("l:" + value(o, "getPersistentId"))
-        val dateMs = readDateMs(o, "getDateAdded", "getDateDownloaded", "getDatePlayed")
+        val dateAddedMs = readDateMs(o, "getDateAdded", "getDateDownloaded")
+        val lastPlayedMs = readDateMs(o, "getDatePlayed", "getLastDatePlayed")
+        val rawLike = value(o, "getLikeState").toIntOrNull()
+        val (likedVal, dislikedVal) = likeStateConstants
+        val normalizedLike = when (rawLike) {
+            likedVal -> 1
+            dislikedVal -> -1
+            else -> 0
+        }
+        val inLib = fromLibrary || (call(o, "isInLibrary") == true)
         return Track(
             id = id,
             title = title,
@@ -322,11 +337,14 @@ internal class Library(val loader: ClassLoader) {
             album = value(o, "getCollectionName"),
             art = art(o),
             plays = value(o, "getPlayCount").toLongOrNull() ?: 0L,
-            date = dateMs,
+            date = if (dateAddedMs > 0L) dateAddedMs else lastPlayedMs,
+            lastPlayed = lastPlayedMs,
+            likeState = normalizedLike,
+            inLibrary = inLib,
         )
     }
 
-    fun songs(): List<Track> = buildList { each(QueryKind.SONGS) { readTrack(it)?.let(::add) } }
+    fun songs(): List<Track> = buildList { each(QueryKind.SONGS) { readTrack(it, fromLibrary = true)?.let(::add) } }
 
     /**
      * Queries AM 1635 local Artist table (`MediaLibrary.n(pa1$a().a())`) to retrieve
@@ -477,8 +495,70 @@ internal class Library(val loader: ClassLoader) {
     }
 }
 
+internal data class CachedCatalog(
+    val tracks: List<Track>,
+    val deep: Boolean,
+    val updatedAt: Long,
+)
+
+internal data class CacheStats(
+    val artistFiles: Int = 0,
+    val deepArtistFiles: Int = 0,
+    val totalCatalogTracks: Int = 0,
+    val artistBytes: Long = 0L,
+    val portraitFiles: Int = 0,
+    val portraitBytes: Long = 0L,
+    val playlistFiles: Int = 0,
+    val playlistBytes: Long = 0L,
+    val oldestArtistUpdatedAt: Long = 0L,
+    val newestArtistUpdatedAt: Long = 0L,
+) {
+    val totalBytes: Long get() = artistBytes + portraitBytes + playlistBytes
+    val totalFiles: Int get() = artistFiles + portraitFiles + playlistFiles
+}
+
+internal data class GroupCatalogSyncState(
+    val totalArtists: Int,
+    val cachedArtists: Int,
+    val deepArtists: Int,
+    val syncingArtists: Int,
+    val remoteTrackCount: Int,
+    val oldestUpdatedAt: Long,
+)
+
+internal enum class CacheClearScope {
+    CATALOG_ONLY,
+    PORTRAITS_ONLY,
+    PLAYLISTS_ONLY,
+    ALL,
+}
+
+internal fun formatCacheTtl(days: Int): String = if (days <= 0) "永久" else "$days 天"
+
+internal fun formatByteSize(bytes: Long): String {
+    val safe = bytes.coerceAtLeast(0L)
+    return when {
+        safe < 1024L -> "$safe B"
+        safe < 1024L * 1024L -> String.format(Locale.US, "%.1f KB", safe / 1024.0)
+        else -> String.format(Locale.US, "%.2f MB", safe / (1024.0 * 1024.0))
+    }
+}
+
+internal fun formatCacheAge(updatedAtMs: Long, nowMs: Long = System.currentTimeMillis()): String {
+    if (updatedAtMs <= 0L) return "尚未缓存"
+    val diff = (nowMs - updatedAtMs).coerceAtLeast(0L)
+    return when {
+        diff < 60_000L -> "刚刚"
+        diff < 3_600_000L -> "${diff / 60_000L} 分钟前"
+        diff < 86_400_000L -> "${diff / 3_600_000L} 小时前"
+        else -> "${diff / 86_400_000L} 天前"
+    }
+}
+
 internal class Catalog(val dir: File) {
     @Volatile var country: String = storefrontToCountry(null)
+    /** Catalog cache validity in days. `0` means never expire automatically. */
+    @Volatile var cacheTtlDays: Int = 7
     private val portraitDir get() = File(dir, "portraits")
     private val playlistDir get() = File(dir, "playlists")
 
@@ -565,8 +645,9 @@ internal class Catalog(val dir: File) {
             val age = System.currentTimeMillis() - cacheFile.lastModified()
             val cached = runCatching { cacheFile.readText().trim() }.getOrNull()
             if (cached != null) {
+                val portraitTtl = if (cacheTtlDays <= 0) Long.MAX_VALUE else maxOf(14L, cacheTtlDays.toLong()) * 86_400_000L
                 if (cached == "NONE" && age < 86_400_000L) return null
-                if (cached.startsWith("https://") && age < 14L * 86_400_000L) return cached
+                if (cached.startsWith("https://") && age < portraitTtl) return cached
             }
         }
         val fetched = runCatching {
@@ -625,21 +706,140 @@ internal class Catalog(val dir: File) {
     fun albums(id: String): List<String> = get("lookup?id=$id&entity=album&limit=200").map { it.optString("collectionId") }.filter(::valid).distinct()
     fun albumSongs(ids: List<String>): List<Track> = parse(get("lookup?id=" + ids.joinToString(",") + "&entity=song&limit=200"))
 
-    fun cached(id: String): List<Track> {
+    fun cachedEntry(id: String, nowMs: Long = System.currentTimeMillis()): CachedCatalog? {
         val f = File(dir, "$country-$id.json")
-        if (!f.exists() || System.currentTimeMillis() - f.lastModified() > 7L * 86_400_000L) return emptyList()
+        if (!f.exists()) return null
         return runCatching {
-            val a = JSONArray(f.readText())
-            List(a.length()) { Track.read(a.getJSONArray(it)) }
-        }.getOrDefault(emptyList())
+            val raw = f.readText().trim()
+            if (raw.isEmpty()) return@runCatching null
+            val deep: Boolean
+            val updatedAt: Long
+            val arr: JSONArray
+            if (raw.startsWith("{")) {
+                val obj = JSONObject(raw)
+                deep = obj.optBoolean("deep", false)
+                updatedAt = obj.optLong("updatedAt", f.lastModified()).takeIf { it > 0L } ?: f.lastModified()
+                arr = obj.optJSONArray("tracks") ?: JSONArray()
+            } else {
+                deep = false
+                updatedAt = f.lastModified()
+                arr = JSONArray(raw)
+            }
+            val ttlDays = cacheTtlDays
+            if (ttlDays > 0 && nowMs - updatedAt > ttlDays.toLong() * 86_400_000L) {
+                return@runCatching null
+            }
+            val tracks = List(arr.length()) { Track.read(arr.getJSONArray(it)) }
+            if (tracks.isEmpty()) null else CachedCatalog(tracks = tracks, deep = deep, updatedAt = updatedAt)
+        }.getOrNull()
     }
 
-    fun save(id: String, t: List<Track>) {
-        if (t.isNotEmpty()) {
-            runCatching {
-                dir.mkdirs()
-                File(dir, "$country-$id.json").writeText(JSONArray(t.map { it.json() }).toString())
+    fun cached(id: String, nowMs: Long = System.currentTimeMillis()): List<Track> =
+        cachedEntry(id, nowMs)?.tracks.orEmpty()
+
+    fun save(id: String, t: List<Track>, deep: Boolean = false, nowMs: Long = System.currentTimeMillis()) {
+        if (t.isEmpty()) return
+        runCatching {
+            dir.mkdirs()
+            val payload = JSONObject()
+                .put("deep", deep)
+                .put("updatedAt", nowMs)
+                .put("tracks", JSONArray(t.map { it.json() }))
+                .toString()
+            val dest = File(dir, "$country-$id.json")
+            val tmp = File(dir, "$country-$id.json.tmp")
+            tmp.writeText(payload)
+            if (dest.exists()) dest.delete()
+            if (!tmp.renameTo(dest)) {
+                dest.writeText(payload)
+                tmp.delete()
             }
         }
     }
+
+    fun deleteArtistCache(id: String): Boolean =
+        runCatching { File(dir, "$country-$id.json").delete() }.getOrDefault(false)
+
+    fun inspectCache(): CacheStats {
+        var artistFiles = 0
+        var deepArtistFiles = 0
+        var totalCatalogTracks = 0
+        var artistBytes = 0L
+        var oldest = Long.MAX_VALUE
+        var newest = 0L
+
+        dir.listFiles()?.forEach { f ->
+            if (!f.isFile || !f.name.endsWith(".json")) return@forEach
+            artistFiles++
+            artistBytes += f.length()
+            runCatching {
+                val raw = f.readText().trim()
+                val updatedAt: Long
+                val count: Int
+                val deep: Boolean
+                if (raw.startsWith("{")) {
+                    val obj = JSONObject(raw)
+                    deep = obj.optBoolean("deep", false)
+                    updatedAt = obj.optLong("updatedAt", f.lastModified()).takeIf { it > 0L } ?: f.lastModified()
+                    count = obj.optJSONArray("tracks")?.length() ?: 0
+                } else {
+                    deep = false
+                    updatedAt = f.lastModified()
+                    count = JSONArray(raw).length()
+                }
+                if (deep) deepArtistFiles++
+                totalCatalogTracks += count
+                if (updatedAt > 0L) {
+                    if (updatedAt < oldest) oldest = updatedAt
+                    if (updatedAt > newest) newest = updatedAt
+                }
+            }
+        }
+
+        var portraitFiles = 0
+        var portraitBytes = 0L
+        portraitDir.listFiles()?.forEach { f ->
+            if (f.isFile) {
+                portraitFiles++
+                portraitBytes += f.length()
+            }
+        }
+
+        var playlistFiles = 0
+        var playlistBytes = 0L
+        playlistDir.listFiles()?.forEach { f ->
+            if (f.isFile) {
+                playlistFiles++
+                playlistBytes += f.length()
+            }
+        }
+
+        return CacheStats(
+            artistFiles = artistFiles,
+            deepArtistFiles = deepArtistFiles,
+            totalCatalogTracks = totalCatalogTracks,
+            artistBytes = artistBytes,
+            portraitFiles = portraitFiles,
+            portraitBytes = portraitBytes,
+            playlistFiles = playlistFiles,
+            playlistBytes = playlistBytes,
+            oldestArtistUpdatedAt = if (oldest == Long.MAX_VALUE) 0L else oldest,
+            newestArtistUpdatedAt = newest,
+        )
+    }
+
+    private fun deleteFilesIn(folder: File, predicate: (File) -> Boolean = { it.isFile }): Int {
+        var removed = 0
+        folder.listFiles()?.forEach { f ->
+            if (f.isFile && predicate(f) && runCatching { f.delete() }.getOrDefault(false)) {
+                removed++
+            }
+        }
+        return removed
+    }
+
+    fun clearArtistCatalogCache(): Int = deleteFilesIn(dir) { it.name.endsWith(".json") || it.name.endsWith(".tmp") }
+    fun clearPortraitCache(): Int = deleteFilesIn(portraitDir)
+    fun clearPlaylistCache(): Int = deleteFilesIn(playlistDir)
+    fun clearAllCache(): Int = clearArtistCatalogCache() + clearPortraitCache() + clearPlaylistCache()
 }

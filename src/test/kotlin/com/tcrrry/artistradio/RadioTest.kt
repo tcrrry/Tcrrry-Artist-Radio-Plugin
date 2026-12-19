@@ -470,4 +470,353 @@ class RadioTest {
         assertEquals(4, timeoutTries)
         assertTrue(hitTimeout)
     }
+
+    @Test fun listeningTrackerRecordsGenuinePlayAndRejectsSkipsPausesAndScrubs() {
+        val commits = mutableListOf<Pair<String, String>>()
+        val tracker = ListeningTracker { tid, key, _, _ -> commits += tid to key }
+
+        // 1. 2-second fast skip must NOT commit
+        var now = 1_000_000L
+        tracker.onSample(PlaybackSample(1L, "100001", "Fast Skip", "Artist A", 0L, 200_000L, playing = true, nowMs = now))
+        now += 2_000L
+        tracker.onSample(PlaybackSample(1L, "100001", "Fast Skip", "Artist A", 2_000L, 200_000L, playing = true, nowMs = now))
+        // Switch track
+        now += 1_000L
+        tracker.onSample(PlaybackSample(2L, "100002", "Paused Track", "Artist A", 0L, 200_000L, playing = true, nowMs = now))
+        assertEquals(0, commits.size)
+
+        // 2. 10s listen + 120s pause + skip must NOT commit
+        repeat(4) { step ->
+            now += 2_500L
+            tracker.onSample(PlaybackSample(2L, "100002", "Paused Track", "Artist A", (step + 1) * 2_500L, 200_000L, playing = true, nowMs = now))
+        }
+        now += 1_000L
+        tracker.onSample(PlaybackSample(2L, "100002", "Paused Track", "Artist A", 10_000L, 200_000L, playing = false, nowMs = now))
+        now += 120_000L
+        tracker.onSample(PlaybackSample(2L, "100002", "Paused Track", "Artist A", 10_000L, 200_000L, playing = false, nowMs = now))
+        assertEquals(0, commits.size)
+
+        // 3. Scrub jump from 0:02 to 2:30 in 1 second must NOT commit
+        now += 1_000L
+        tracker.onSample(PlaybackSample(3L, "100003", "Scrubbed", "Artist B", 2_000L, 200_000L, playing = true, nowMs = now))
+        now += 1_000L
+        tracker.onSample(PlaybackSample(3L, "100003", "Scrubbed", "Artist B", 150_000L, 200_000L, playing = true, nowMs = now))
+        assertEquals(0, commits.size)
+
+        // 4. Genuine 30s playback commits ONCE, and repeat-one loop commits a 2nd time
+        now += 1_000L
+        tracker.onSample(PlaybackSample(4L, "100004", "Real Song (2023 Remaster)", "YOASOBI", 0L, 240_000L, playing = true, nowMs = now))
+        repeat(15) { step ->
+            now += 2_500L
+            tracker.onSample(PlaybackSample(4L, "100004", "Real Song (2023 Remaster)", "YOASOBI", (step + 1) * 2_500L, 240_000L, playing = true, nowMs = now))
+        }
+        assertEquals(1, commits.size)
+        assertEquals("100004", commits[0].first)
+        assertEquals("yoasobi|real song", commits[0].second)
+
+        // Loop back to 0:01 and listen 30s again -> 2nd commit
+        now += 2_500L
+        tracker.onSample(PlaybackSample(4L, "100004", "Real Song (2023 Remaster)", "YOASOBI", 1_000L, 240_000L, playing = true, nowMs = now))
+        repeat(13) { step ->
+            now += 2_500L
+            tracker.onSample(PlaybackSample(4L, "100004", "Real Song (2023 Remaster)", "YOASOBI", 1_000L + (step + 1) * 2_500L, 240_000L, playing = true, nowMs = now))
+        }
+        assertEquals(2, commits.size)
+
+        // 5. Short 30s track commits at 40% (12s)
+        now += 1_000L
+        tracker.onSample(PlaybackSample(5L, "100005", "Interlude", "Artist C", 0L, 30_000L, playing = true, nowMs = now))
+        repeat(5) { step ->
+            now += 2_500L
+            tracker.onSample(PlaybackSample(5L, "100005", "Interlude", "Artist C", (step + 1) * 2_500L, 30_000L, playing = true, nowMs = now))
+        }
+        assertEquals(3, commits.size)
+        assertEquals("100005", commits[2].first)
+
+        // 6. Live radio never commits
+        now += 1_000L
+        tracker.onSample(PlaybackSample(6L, "100006", "Apple Music 1", "Live", 0L, 0L, playing = true, isLive = true, nowMs = now))
+        repeat(15) {
+            now += 2_500L
+            tracker.onSample(PlaybackSample(6L, "100006", "Apple Music 1", "Live", 0L, 0L, playing = true, isLive = true, nowMs = now))
+        }
+        assertEquals(3, commits.size)
+    }
+
+    @Test fun heardStoreRoundTripsAndRecognizesCrossEditionSongs() {
+        val store = HeardStore()
+        store.record("1543554211", heardTrackKey("YOASOBI", "夜に駆ける (2023 Remaster)"), 1_700_000_000_000L)
+        store.record("1543554211", heardTrackKey("YOASOBI", "夜に駆ける"), 1_700_000_060_000L)
+
+        val reloaded = HeardStore()
+        reloaded.loadFromJsonString(store.toJsonString())
+
+        // Different catalog ID for single edition still matches via normalized key
+        val singleKey = heardTrackKey("YOASOBI", "夜に駆ける")
+        assertTrue(reloaded.isHeard("9999999999", singleKey))
+        assertEquals(2L, reloaded.playCount("9999999999", singleKey))
+    }
+
+    @Test fun freshnessModesStrictlySeparateUnheardLibraryAndChosenPlaylist() {
+        val tFavorite = Track("100001", "Star Song", "11111", "Artist A", plays = 40L, likeState = 1, inLibrary = true)
+        val tPlayedDateOnly = Track("100002", "DatePlayed Song", "11111", "Artist A", plays = 0L, lastPlayed = 1_700_000_000_000L, inLibrary = true)
+        val tInLibZeroPlays = Track("100003", "Lib Unplayed", "11111", "Artist A", plays = 0L, inLibrary = true)
+        val tOutsideLib = Track("100004", "Catalog Gem", "11111", "Artist A", plays = 0L, inLibrary = false)
+        val pools = mapOf("11111" to listOf(tFavorite, tPlayedDateOnly, tInLibZeroPlays, tOutsideLib))
+
+        val ctx = FamiliarityContext(
+            libraryIds = setOf("100001", "100002", "100003"),
+            playlistIds = setOf("100003"),
+            localRecorderSize = 5,
+        )
+
+        // 1. UNHEARD mode: plays>0 or lastPlayed>0 or liked -> familiar; 0-play lib + catalog -> unfamiliar
+        val gUnheard = Group().apply {
+            select("11111", true)
+            freshMode = FreshMode.UNHEARD
+            fresh = 0
+        }
+        val statsUnheard = computePoolFamiliarityStats(gUnheard, pools, ctx)
+        assertEquals(2, statsUnheard.familiarCount)
+        assertEquals(2, statsUnheard.unfamiliarCount)
+
+        // 0% fresh picks ONLY familiar; 100% fresh picks ONLY unfamiliar
+        val pickFamiliar = Scheduler(Random(7)).next(gUnheard, pools, emptySet(), emptyList(), 2, familiarity = ctx)
+        assertTrue(pickFamiliar.all { it.id in setOf("100001", "100002") })
+        gUnheard.fresh = 100
+        val pickUnheard = Scheduler(Random(7)).next(gUnheard, pools, emptySet(), emptyList(), 2, familiarity = ctx)
+        assertTrue(pickUnheard.all { it.id in setOf("100003", "100004") })
+
+        // 2. OUTSIDE_LIBRARY mode: all 3 library tracks familiar (even 0-play), only catalog track unfamiliar
+        val gLib = Group().apply {
+            select("11111", true)
+            freshMode = FreshMode.OUTSIDE_LIBRARY
+            fresh = 100
+        }
+        val statsLib = computePoolFamiliarityStats(gLib, pools, ctx)
+        assertEquals(3, statsLib.familiarCount)
+        assertEquals(1, statsLib.unfamiliarCount)
+        val pickOutLib = Scheduler(Random(7)).next(gLib, pools, emptySet(), emptyList(), 1, familiarity = ctx)
+        assertEquals("100004", pickOutLib.first().id)
+
+        // 3. OUTSIDE_PLAYLIST mode: ONLY track in chosen reference playlist ("100003") is familiar!
+        val gPl = Group().apply {
+            select("11111", true)
+            freshMode = FreshMode.OUTSIDE_PLAYLIST
+            freshPlaylistId = "pl_jpop"
+            freshPlaylistTitle = "Jpop"
+            fresh = 0
+        }
+        val statsPl = computePoolFamiliarityStats(gPl, pools, ctx)
+        assertEquals(1, statsPl.familiarCount)
+        assertEquals(3, statsPl.unfamiliarCount)
+        val pickInPl = Scheduler(Random(7)).next(gPl, pools, emptySet(), emptyList(), 1, familiarity = ctx)
+        assertEquals("100003", pickInPl.first().id)
+
+        // Verify Group JSON round-trips freshMode + reference playlist cleanly
+        val roundTrip = Group(JSONObject(gPl.json().toString()))
+        assertEquals(FreshMode.OUTSIDE_PLAYLIST, roundTrip.freshMode)
+        assertEquals("pl_jpop", roundTrip.freshPlaylistId)
+        assertEquals("Jpop", roundTrip.freshPlaylistTitle)
+
+        // Verify high-play starred favorite clearly beats 1-play track in weighted sampling
+        var starWins = 0
+        val rng = Random(42)
+        val twoFamiliar = mapOf("11111" to listOf(tFavorite, tPlayedDateOnly))
+        val gFav = Group().apply { select("11111", true); freshMode = FreshMode.UNHEARD; fresh = 0 }
+        repeat(200) {
+            val first = Scheduler(rng).next(gFav, twoFamiliar, emptySet(), emptyList(), 1, familiarity = ctx).first()
+            if (first.id == tFavorite.id) starWins++
+        }
+        assertTrue("Expected high-play starred track to dominate familiar picks, got $starWins/200", starWins > 140)
+    }
+
+    @Test fun playlistPickDefaultsToNonBindingAndUnlinkSupportsKeepOrDropArtists() {
+        val g = Group()
+        // Picking 6 artists from a playlist with followPlaylist=false must NOT bind the playlist
+        val picked = setOf("10001", "10002", "10003", "10004", "10005", "10006")
+        g.applyPlaylistPick("pl_1", "Jpop", picked, emptySet(), followPlaylist = false)
+        assertTrue(g.links.isEmpty())
+        assertEquals(picked, g.members())
+
+        // Explicitly following a playlist creates a link, and unlinking with keepArtists=true preserves all artists
+        val gBound = Group()
+        gBound.applyPlaylistPick("pl_1", "Jpop", picked, emptySet(), followPlaylist = true)
+        assertEquals(1, gBound.links.size)
+        gBound.unlinkPlaylist("pl_1", keepArtists = true)
+        assertTrue(gBound.links.isEmpty())
+        assertEquals(picked, gBound.members())
+
+        // Unlinking with keepArtists=false removes artists exclusive to that playlist
+        val gDrop = Group()
+        gDrop.select("99999", true)
+        gDrop.applyPlaylistPick("pl_1", "Jpop", picked, emptySet(), followPlaylist = true)
+        gDrop.unlinkPlaylist("pl_1", keepArtists = false)
+        assertTrue(gDrop.links.isEmpty())
+        assertEquals(setOf("99999"), gDrop.members())
+    }
+
+    @Test fun strictZeroPercentNeverLeaksUnfamiliarEvenAcrossMultipleFullCycles() {
+        // Exact user scenario: 6 artists, Jpop reference playlist:
+        // 5 artists have 10 familiar + 40 unfamiliar tracks each (50 familiar, 200 unfamiliar),
+        // 1 artist has 0 familiar + 40 unfamiliar tracks (40 unfamiliar).
+        val artistIds = (1..6).map { "2000$it" }
+        val familiarIds = mutableSetOf<String>()
+        val pools = artistIds.associateWith { aid ->
+            val hasFamiliar = aid != "20006"
+            val fam = if (hasFamiliar) {
+                (1..10).map { i ->
+                    val tid = "${aid}0$i"
+                    familiarIds += tid
+                    Track(tid, "Fam_$aid-$i", aid, "Artist_$aid")
+                }
+            } else {
+                emptyList()
+            }
+            val unfam = (1..40).map { i ->
+                Track("${aid}9$i", "Unfam_$aid-$i", aid, "Artist_$aid")
+            }
+            fam + unfam
+        }
+        val ctx = FamiliarityContext(playlistIds = familiarIds)
+        val group = Group().apply {
+            manual += artistIds
+            freshMode = FreshMode.OUTSIDE_PLAYLIST
+            freshPlaylistId = "pl_jpop"
+            freshPlaylistTitle = "Jpop"
+            fresh = 0
+        }
+
+        // Draw 200 tracks (4 full cycles of the 50 familiar tracks!)
+        val sched = Scheduler(Random(123))
+        val drawn = sched.next(group, pools, emptySet(), emptyList(), 200, familiarity = ctx)
+        assertEquals(200, drawn.size)
+        assertTrue("0% familiar leaked unfamiliar tracks!", drawn.all { it.id in familiarIds })
+        assertTrue("Artist with 0 familiar tracks must not leak!", drawn.none { it.aid == "20006" })
+        // First 50 tracks must exhaust all 50 familiar tracks cleanly before repeating
+        assertEquals(50, drawn.take(50).map { it.id }.distinct().size)
+    }
+
+    @Test fun strictHundredPercentNeverLeaksFamiliarEvenAcrossMultipleFullCycles() {
+        val artistIds = listOf("30001", "30002", "30003")
+        val familiarIds = mutableSetOf<String>()
+        val pools = artistIds.associateWith { aid ->
+            val fam = (1..30).map { i ->
+                val tid = "${aid}1$i"
+                familiarIds += tid
+                Track(tid, "Fam_$aid-$i", aid, "Artist_$aid")
+            }
+            val unfam = if (aid == "30003") {
+                emptyList() // 0 unfamiliar for artist 3
+            } else {
+                (1..8).map { i -> Track("${aid}2$i", "Unfam_$aid-$i", aid, "Artist_$aid") }
+            }
+            fam + unfam
+        }
+        val ctx = FamiliarityContext(playlistIds = familiarIds)
+        val group = Group().apply {
+            manual += artistIds
+            freshMode = FreshMode.OUTSIDE_PLAYLIST
+            freshPlaylistId = "pl_ref"
+            fresh = 100
+        }
+
+        // Only 16 unfamiliar tracks total; draw 100 tracks (>6 full cycles)
+        val drawn = Scheduler(Random(456)).next(group, pools, emptySet(), emptyList(), 100, familiarity = ctx)
+        assertEquals(100, drawn.size)
+        assertTrue("100% exploration leaked familiar tracks!", drawn.none { it.id in familiarIds })
+        assertTrue("Artist with 0 unfamiliar tracks must not leak!", drawn.none { it.aid == "30003" })
+        assertEquals(16, drawn.take(16).map { it.id }.distinct().size)
+    }
+
+    @Test fun mixedFreshnessKeepsBalancedRatioWhenUnfamiliarPoolIsMuchLarger() {
+        val artistIds = listOf("40001", "40002", "40003")
+        val familiarIds = mutableSetOf<String>()
+        val pools = artistIds.associateWith { aid ->
+            val fam = (1..5).map { i ->
+                val tid = "${aid}0$i"
+                familiarIds += tid
+                Track(tid, "Fam_$aid-$i", aid, "Artist_$aid")
+            }
+            val unfam = (1..50).map { i -> Track("${aid}9$i", "Unfam_$aid-$i", aid, "Artist_$aid") }
+            fam + unfam
+        }
+        val ctx = FamiliarityContext(playlistIds = familiarIds)
+        val group = Group().apply {
+            manual += artistIds
+            freshMode = FreshMode.OUTSIDE_PLAYLIST
+            freshPlaylistId = "pl_ref"
+            fresh = 50
+        }
+        val drawn = Scheduler(Random(789)).next(group, pools, emptySet(), emptyList(), 200, familiarity = ctx)
+        val famCount = drawn.count { it.id in familiarIds }
+        assertTrue("Expected balanced ~50% familiar share (got $famCount/200)", famCount in 70..130)
+    }
+
+    @Test fun catalogCacheSupportsConfigurableTtlDeepFlagInspectionAndSelectiveClear() {
+        val tempDir = java.nio.file.Files.createTempDirectory("artistradio-cache-test").toFile()
+        try {
+            val catalog = Catalog(tempDir).apply { country = "cn"; cacheTtlDays = 7 }
+            val t0 = 1_700_000_000_000L
+            val dayMs = 86_400_000L
+            val t1 = Track("500001", "Song One", "10001", "Artist A")
+            val t2 = Track("500002", "Song Two", "10001", "Artist A")
+
+            // 1. Legacy JSONArray file remains readable with deep=false
+            val legacyFile = java.io.File(tempDir, "cn-10002.json")
+            legacyFile.writeText(JSONArray(listOf(t1.json())).toString())
+            legacyFile.setLastModified(t0)
+            val legacyEntry = checkNotNull(catalog.cachedEntry("10002", nowMs = t0 + 2 * dayMs))
+            assertFalse(legacyEntry.deep)
+            assertEquals(1, legacyEntry.tracks.size)
+
+            // 2. New format persists deep=true + updatedAt and respects custom TTL days
+            catalog.save("10001", listOf(t1, t2), deep = true, nowMs = t0)
+            val freshEntry = checkNotNull(catalog.cachedEntry("10001", nowMs = t0 + 2 * dayMs))
+            assertTrue(freshEntry.deep)
+            assertEquals(2, freshEntry.tracks.size)
+
+            catalog.cacheTtlDays = 1
+            assertNull("1-day TTL must expire 2-day-old cache", catalog.cachedEntry("10001", nowMs = t0 + 2 * dayMs))
+
+            catalog.cacheTtlDays = 0 // permanent
+            assertEquals(2, catalog.cached("10001", nowMs = t0 + 365 * dayMs).size)
+
+            // 3. Inspection counts all 3 cache buckets accurately
+            val portraitDir = java.io.File(tempDir, "portraits").apply { mkdirs() }
+            java.io.File(portraitDir, "cn-10001.txt").writeText("https://is1-ssl.mzstatic.com/p.jpg")
+            val playlistDir = java.io.File(tempDir, "playlists").apply { mkdirs() }
+            java.io.File(playlistDir, "cn-pl.demo.json").writeText("""{"cover":"","tracks":[]}""")
+
+            val stats = catalog.inspectCache()
+            assertEquals(2, stats.artistFiles)
+            assertEquals(1, stats.deepArtistFiles)
+            assertEquals(3, stats.totalCatalogTracks)
+            assertEquals(1, stats.portraitFiles)
+            assertEquals(1, stats.playlistFiles)
+            assertEquals(4, stats.totalFiles)
+            assertTrue(stats.totalBytes > 0L)
+
+            // 4. Selective clear removes only targeted bucket
+            assertEquals(1, catalog.clearPortraitCache())
+            assertEquals(0, catalog.inspectCache().portraitFiles)
+            assertEquals(2, catalog.inspectCache().artistFiles)
+
+            assertEquals(1, catalog.clearPlaylistCache())
+            assertEquals(0, catalog.inspectCache().playlistFiles)
+
+            assertEquals(2, catalog.clearArtistCatalogCache())
+            assertEquals(0, catalog.inspectCache().totalFiles)
+
+            // 5. Formatting helpers
+            assertEquals("永久", formatCacheTtl(0))
+            assertEquals("7 天", formatCacheTtl(7))
+            assertEquals("512 B", formatByteSize(512L))
+            assertEquals("2.0 KB", formatByteSize(2048L))
+            assertEquals("刚刚", formatCacheAge(t0, nowMs = t0 + 10_000L))
+            assertEquals("3 天前", formatCacheAge(t0, nowMs = t0 + 3 * dayMs))
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
 }

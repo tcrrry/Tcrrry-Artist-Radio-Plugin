@@ -241,6 +241,7 @@ internal class Panel(
     var syncPid = ""
     var subRows = listOf<Track>()
     var checkIds = linkedSetOf<String>()
+    private var initialCheckIds = setOf<String>()
     var threshold = 1
     var followAll = false
     var queryVersion = 0
@@ -260,12 +261,33 @@ internal class Panel(
     private var pickToolsHost: LinearLayout? = null
     private var weightFilterRow: LinearLayout? = null
     private var thresholdChipsHost: LinearLayout? = null
+    private var pickerFollowSwitch: AnimatedGlassSwitchRow? = null
+    private var editFreshStatsRefresh: (() -> Unit)? = null
+    private var cacheRefreshFn: (() -> Unit)? = null
+    private var listCacheSubTv: TextView? = null
+    private var cacheReturnPage = "list"
 
     private val change: () -> Unit = {
         if (!gone && page in listOf("list", "pick")) render()
     }
     private val playlistUpdated: () -> Unit = {
         if (!gone && page == "pick" && tab == 1) refreshResults()
+        if (!gone && page == "edit") editFreshStatsRefresh?.invoke()
+    }
+    private val heardUpdated: () -> Unit = {
+        if (!gone) {
+            if (page == "list") render()
+            else if (page == "edit") editFreshStatsRefresh?.invoke()
+        }
+    }
+    private val catalogUpdated: () -> Unit = {
+        if (!gone) {
+            when (page) {
+                "edit" -> editFreshStatsRefresh?.invoke()
+                "cache" -> cacheRefreshFn?.invoke()
+                "list" -> refreshListCacheSubtitle()
+            }
+        }
     }
     private val portraitUpdated: () -> Unit = {
         if (!gone) {
@@ -282,6 +304,8 @@ internal class Panel(
         app.refresh = change
         app.onPortraitUpdated = portraitUpdated
         app.onPlaylistUpdated = playlistUpdated
+        app.onHeardUpdated = heardUpdated
+        app.onCatalogUpdated = catalogUpdated
         render()
         if (!app.loading) app.sync()
     }
@@ -294,6 +318,21 @@ internal class Panel(
         if (app.refresh === change) app.refresh = null
         if (app.onPortraitUpdated === portraitUpdated) app.onPortraitUpdated = null
         if (app.onPlaylistUpdated === playlistUpdated) app.onPlaylistUpdated = null
+        if (app.onHeardUpdated === heardUpdated) app.onHeardUpdated = null
+        if (app.onCatalogUpdated === catalogUpdated) app.onCatalogUpdated = null
+    }
+
+    private fun refreshListCacheSubtitle() {
+        val target = listCacheSubTv ?: return
+        app.inspectCacheAsync { stats ->
+            if (gone || listCacheSubTv !== target) return@inspectCacheAsync
+            val ttl = formatCacheTtl(app.cacheTtlDays)
+            target.text = if (stats.totalFiles == 0) {
+                "暂无缓存 · 有效期 $ttl"
+            } else {
+                "${stats.artistFiles} 位歌手（${stats.deepArtistFiles} 位已搜全）· ${formatByteSize(stats.totalBytes)} · 有效期 $ttl"
+            }
+        }
     }
 
     fun back(): Boolean {
@@ -309,6 +348,7 @@ internal class Panel(
             "pick" -> go(if (newGroup) "list" else "edit")
             "edit" -> go("list")
             "blocks" -> go(if (globalMode) "list" else "edit")
+            "cache" -> go(cacheReturnPage)
             "versions" -> {
                 group.versions = versionsPrior
                 go("edit")
@@ -424,6 +464,10 @@ internal class Panel(
         pickToolsHost = null
         weightFilterRow = null
         thresholdChipsHost = null
+        pickerFollowSwitch = null
+        editFreshStatsRefresh = null
+        cacheRefreshFn = null
+        listCacheSubTv = null
 
         val handle = View(c).apply {
             background = RadioGlass.solid(c, if (dark) 0x44FFFFFF else 0x26000000, 99f)
@@ -436,6 +480,7 @@ internal class Panel(
             "pick", "pickerList", "weight", "blocks" -> picker()
             "edit" -> edit()
             "versions" -> versions()
+            "cache" -> cachePage()
         }
     }
 
@@ -605,8 +650,18 @@ internal class Panel(
         if (app.groups.isNotEmpty()) {
             b.put(label("点卡片立即播放，长按或点右侧按钮展开菜单", 12.5f, muted), gap = 12)
         }
-        val statusText = if (app.loading) "正在同步资料库…" else app.status
-        b.put(menuCardRow("Apple Music 资料库", statusText, "刷新") { app.sync(); render() }, gap = 10)
+        val statusText = app.libraryStatusLine()
+        b.put(menuCardRow("Apple Music 资料库", statusText, "刷新") { app.sync(); render() }, gap = 8)
+        val cacheRow = menuCardRow(
+            "曲库与图片缓存",
+            "正在统计缓存 · 有效期 ${formatCacheTtl(app.cacheTtlDays)}",
+        ) {
+            cacheReturnPage = "list"
+            go("cache")
+        }
+        listCacheSubTv = (cacheRow.getChildAt(0) as? LinearLayout)?.getChildAt(1) as? TextView
+        b.put(cacheRow, gap = 10)
+        refreshListCacheSubtitle()
         if (app.player.group != null) {
             b.put(
                 glassBtn("停止当前自动补歌", destructive = true) {
@@ -676,7 +731,56 @@ internal class Panel(
         name.watch { group.name = it.trim() }
         b.put(name, gap = 14)
 
-        b.put(menuCardRow("歌手与播放列表", "${group.members().size} 位歌手 · ${group.links.size} 张同步歌单") { tab = 3; go("pick") }, gap = 8)
+        val memberSubtitle = if (group.links.isEmpty()) {
+            "${group.members().size} 位歌手"
+        } else {
+            val linkedNames = group.links.values.joinToString("、") { it.title.ifBlank { "未命名歌单" } }
+            "${group.members().size} 位歌手 · 跟随「$linkedNames」"
+        }
+        b.put(menuCardRow("歌手与歌单", memberSubtitle) { tab = 3; go("pick") }, gap = 8)
+
+        if (group.links.isNotEmpty()) {
+            val linksCard = box().apply {
+                background = RadioGlass.card(c, colors, radiusDp = 16f)
+                setPadding(dp(14), dp(12), dp(14), dp(12))
+            }
+            linksCard.put(label("已绑定的同步歌单（歌单增删歌手时自动同步）", 12.5f, gray, weight = 500), gap = 8)
+            val entries = group.links.values.toList()
+            entries.forEachIndexed { idx, follow ->
+                val displayName = follow.title.ifBlank {
+                    app.playlists.find { it.id == follow.id }?.title ?: "已绑定歌单"
+                }
+                val activeLinkedCount = (follow.last - group.removed).size
+                val row = box(true).apply {
+                    background = RadioGlass.solid(
+                        c,
+                        if (dark) 0x18FFFFFF else 0x0B000000,
+                        12f,
+                        if (dark) 0x20FFFFFF else 0x10000000,
+                    )
+                    setPadding(dp(12), dp(9), dp(10), dp(9))
+                }
+                val col = box()
+                col.put(label(displayName, 14.5f, ink, weight = 600).apply { short() }, gap = 2)
+                col.put(
+                    label(
+                        (if (follow.all) "全歌单自动同步" else "部分歌手同步") + " · $activeLinkedCount 位歌手",
+                        12f,
+                        muted,
+                        numeric = true,
+                    ),
+                )
+                row.put(col, 0, -2, 1f)
+                row.put(
+                    glassBtn("解绑", destructive = true, compact = true) { anchor ->
+                        showUnlinkPlaylistDialog(follow.id, displayName, anchor) { render() }
+                    },
+                    -2,
+                )
+                linksCard.put(row, gap = if (idx == entries.lastIndex) 0 else 7)
+            }
+            b.put(linksCard, gap = 8)
+        }
         b.put(menuCardRow("歌手权重", "精细倍率滑块 · 占比可视化 · 批量设置") { go("weight") }, gap = 8)
         b.put(
             menuCardRow("作品范围", flags.indices.filter { group.has(it) }.joinToString("、") { flags[it] }) {
@@ -712,7 +816,7 @@ internal class Panel(
 
         b.put(menuCardRow("本台屏蔽", "${group.blocked.size} 位 · 仅屏蔽主唱") { globalMode = false; go("blocks") }, gap = 14)
 
-        // Freshness control glass card
+        // Freshness control glass card with mode selector, explicit reference playlist picker, and live stats
         val freshCard = box().apply {
             background = RadioGlass.card(c, colors, radiusDp = 18f)
             setPadding(dp(16), dp(14), dp(16), dp(14))
@@ -728,6 +832,137 @@ internal class Panel(
 
         val freshPresets = listOf(0 to "熟悉", 50 to "均衡", 100 to "探索", -1 to "随机")
         val presetViews = mutableListOf<TextView>()
+        val statsStrip = label("", 12f, gray, numeric = true).apply {
+            setPadding(dp(11), dp(8), dp(11), dp(8))
+            background = RadioGlass.solid(
+                c,
+                if (dark) 0x18FFFFFF else 0x0A000000,
+                11f,
+                if (dark) 0x1EFFFFFF else 0x10000000,
+            )
+        }
+        val refPlaylistTitleTv = label("", 13.5f, tint, weight = 600).apply { short() }
+        val refPlaylistRow = box(true).apply {
+            background = RadioGlass.button(c, colors, accent = true, radiusDp = 13f)
+            RadioGlass.attachPressScale(this, 0.98f)
+            setPadding(dp(13), dp(10), dp(12), dp(10))
+            minimumHeight = dp(46)
+            isClickable = true
+            isFocusable = true
+            put(label("参考歌单", 13.5f, ink, weight = 500), -2)
+            put(View(c), dp(10), dp(1))
+            put(refPlaylistTitleTv, 0, -2, 1f)
+            put(label("›", 20f, tint, weight = 400).apply { gravity = Gravity.CENTER }, dp(20))
+        }
+
+        val syncStrip = label("", 12f, gray, numeric = true).apply {
+            setPadding(dp(11), dp(8), dp(11), dp(8))
+            background = RadioGlass.solid(
+                c,
+                if (dark) 0x14FFFFFF else 0x08000000,
+                11f,
+                if (dark) 0x1AFFFFFF else 0x0E000000,
+            )
+        }
+        val deepSyncBtn = glassBtn("立即搜全曲库", accent = true, compact = true) {
+            val st = app.groupCatalogSyncState(group)
+            val allDeep = st.totalArtists > 0 && st.deepArtists >= st.totalArtists
+            app.syncGroupCatalog(group, forceRefresh = allDeep)
+            editFreshStatsRefresh?.invoke()
+        }
+
+        fun updateFreshStats() {
+            val refPid = group.freshPlaylistId
+            val refTitle = group.freshPlaylistTitle.ifBlank {
+                app.playlists.find { it.id == refPid }?.title.orEmpty()
+            }
+            refPlaylistRow.visibility = if (group.freshMode == FreshMode.OUTSIDE_PLAYLIST) View.VISIBLE else View.GONE
+            refPlaylistTitleTv.text = refTitle.ifBlank { "点击选择歌单" }
+
+            val ctx = app.buildFamiliarityContext(group)
+            val stats = computePoolFamiliarityStats(group, app.pools(group), ctx)
+            val boundaryNote = when (group.fresh) {
+                0 -> if (stats.familiarCount > 0) "\n边界：0% 已严格锁定熟悉范围，播完自动循环，不越界" else "\n提示：当前无熟悉曲目，播放时将自动回退全部曲目"
+                100 -> if (stats.unfamiliarCount > 0) "\n边界：100% 已严格锁定探索范围，播完自动循环，不越界" else "\n提示：当前无探索曲目，播放时将自动回退全部曲目"
+                else -> ""
+            }
+            statsStrip.text = when (group.freshMode) {
+                FreshMode.UNHEARD ->
+                    "当前判定：熟悉 ${stats.familiarCount} 首 · 陌生 ${stats.unfamiliarCount} 首\n" +
+                        "依据：AM 播放记录/星标 + 全场景本机有效收听（已记 ${stats.localRecorderSize} 首，≥30秒）$boundaryNote"
+                FreshMode.OUTSIDE_LIBRARY ->
+                    "当前判定：资料库内 ${stats.familiarCount} 首 · 资料库外 ${stats.unfamiliarCount} 首\n" +
+                        "依据：是否已加入 Apple Music 资料库（同曲不同发行版自动归并）$boundaryNote"
+                FreshMode.OUTSIDE_PLAYLIST -> when {
+                    refPid.isBlank() ->
+                        "尚未选择参考歌单，请点击上方「参考歌单」自由挑选（未选时暂按资料库范围判定）$boundaryNote"
+                    app.lists[refPid].isNullOrEmpty() ->
+                        "正在读取参考歌单「${refTitle.ifBlank { "所选歌单" }}」的曲目列表…"
+                    else ->
+                        "当前判定：「$refTitle」内 ${stats.familiarCount} 首 · 歌单外 ${stats.unfamiliarCount} 首\n" +
+                            "依据：仅以所选参考歌单为熟悉范围，歌单外视作探索（仅限本台所选歌手）$boundaryNote"
+                }
+            }
+
+            val sync = app.groupCatalogSyncState(group)
+            val ttlText = formatCacheTtl(app.cacheTtlDays)
+            val allDeep = sync.totalArtists > 0 && sync.deepArtists >= sync.totalArtists
+            syncStrip.text = when {
+                sync.totalArtists == 0 ->
+                    "曲库同步：尚未选择歌手 · 缓存有效期 $ttlText"
+                sync.syncingArtists > 0 ->
+                    "曲库同步：正在深度拉取全专辑（已完成 ${sync.deepArtists}/${sync.totalArtists} 位，拉取中 ${sync.syncingArtists} 位）…"
+                allDeep ->
+                    "曲库同步：已搜全 ${sync.deepArtists}/${sync.totalArtists} 位歌手全专辑 · 更新于 ${formatCacheAge(sync.oldestUpdatedAt)} · 有效期 $ttlText"
+                else ->
+                    "曲库同步：基础目录 ${sync.cachedArtists}/${sync.totalArtists} 位 · 深度全专辑 ${sync.deepArtists}/${sync.totalArtists} 位 · 有效期 $ttlText"
+            }
+            deepSyncBtn.text = when {
+                sync.syncingArtists > 0 -> "正在深度同步…"
+                allDeep -> "强制刷新曲库"
+                else -> "立即搜全曲库"
+            }
+        }
+        editFreshStatsRefresh = ::updateFreshStats
+
+        refPlaylistRow.setOnClickListener { anchor ->
+            anchor.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+            val ordered = sortPlaylists(app.playlists, app.playlistSort) { pid, cnt -> app.lists[pid]?.size ?: cnt }
+            if (ordered.isEmpty()) {
+                app.toast("暂未读取到播放列表，请先刷新资料库")
+                return@setOnClickListener
+            }
+            val selectedIdx = ordered.indexOfFirst { it.id == group.freshPlaylistId }
+            val choices = ordered.map { pl ->
+                val cnt = app.lists[pl.id]?.size ?: pl.count
+                RadioDialogs.ChoiceItem(
+                    title = pl.title,
+                    subtitle = if (cnt > 0) "$cnt 首歌曲" else "订阅/云端歌单（选中后自动加载）",
+                )
+            }
+            RadioDialogMotion.from(anchor) {
+                RadioDialogs.showChoiceBubble(
+                    context = c,
+                    title = "选择参考歌单",
+                    subtitle = "歌单内的歌曲视为「熟悉」，歌单外的歌曲视为「陌生」",
+                    choices = choices,
+                    selectedIndex = selectedIdx,
+                    backdropWindow = currentWindow(),
+                    track = ::trackDialog,
+                ) { idx ->
+                    val chosen = ordered.getOrNull(idx) ?: return@showChoiceBubble
+                    group.freshPlaylistId = chosen.id
+                    group.freshPlaylistTitle = chosen.title
+                    updateFreshStats()
+                    if (app.lists[chosen.id].isNullOrEmpty()) {
+                        app.loadPlaylistTracks(chosen) {
+                            if (!gone && page == "edit") updateFreshStats()
+                        }
+                    }
+                }
+            }
+        }
+
         fun updateFreshVisuals() {
             freshBadge.text = if (group.fresh < 0) "完全随机" else "${group.fresh}% 探索"
             presetViews.forEachIndexed { idx, tv ->
@@ -748,6 +983,7 @@ internal class Panel(
             if (fromUser) {
                 group.fresh = value
                 updateFreshVisuals()
+                updateFreshStats()
             }
         }
         freshCard.put(freshSlider, gap = 8)
@@ -766,6 +1002,7 @@ internal class Panel(
                     group.fresh = target
                     freshSlider.setValueAnimated(max(0, target), animated = true, notify = false)
                     updateFreshVisuals()
+                    updateFreshStats()
                 }
             }
             presetViews += tv
@@ -776,12 +1013,248 @@ internal class Panel(
                 },
             )
         }
-        freshCard.put(presetRow, gap = 10)
-        freshCard.put(label("保留资料库真实播放次数，优先避免连续重复。", 12f, muted))
+        freshCard.put(presetRow, gap = 14)
+
+        freshCard.put(label("陌生判定方式", 13f, gray, weight = 500), gap = 6)
+        val modes = FreshMode.entries
+        val modeSeg = AnimatedSegmentedControl(
+            context = c,
+            choices = modes.map { it.label },
+            initialSelected = modes.indexOf(group.freshMode).coerceAtLeast(0),
+            accentIndicator = false,
+            compact = true,
+        ) { idx ->
+            group.freshMode = modes[idx]
+            if (group.freshMode == FreshMode.OUTSIDE_PLAYLIST && group.freshPlaylistId.isNotBlank() && app.lists[group.freshPlaylistId].isNullOrEmpty()) {
+                app.playlists.find { it.id == group.freshPlaylistId }?.let { pl ->
+                    app.loadPlaylistTracks(pl) { if (!gone && page == "edit") updateFreshStats() }
+                }
+            }
+            updateFreshStats()
+        }
+        freshCard.put(modeSeg, gap = 10)
+        freshCard.put(refPlaylistRow, gap = 10)
+        freshCard.put(statsStrip, gap = 8)
+        freshCard.put(syncStrip, gap = 10)
+
+        val cacheDetailsBtn = glassBtn("缓存详情", compact = true) {
+            cacheReturnPage = "edit"
+            go("cache")
+        }
+        val catalogActionRow = box(true).apply {
+            addView(deepSyncBtn, LinearLayout.LayoutParams(0, -2, 1.25f))
+            addView(cacheDetailsBtn, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(8) })
+        }
+        freshCard.put(catalogActionRow)
+
         updateFreshVisuals()
+        updateFreshStats()
+        app.preloadCachedCatalogs(group) {
+            if (!gone && page == "edit") updateFreshStats()
+        }
+        if (group.freshMode == FreshMode.OUTSIDE_PLAYLIST && group.freshPlaylistId.isNotBlank() && app.lists[group.freshPlaylistId].isNullOrEmpty()) {
+            app.playlists.find { it.id == group.freshPlaylistId }?.let { pl ->
+                app.loadPlaylistTracks(pl) { if (!gone && page == "edit") updateFreshStats() }
+            }
+        }
         b.put(freshCard, gap = 14)
 
         b.put(glassBtn("删除电台", destructive = true) { anchor -> remove(group, anchor) }, gap = 8)
+    }
+
+    fun cachePage() {
+        top("缓存详情", "‹ 返回")
+        val b = scroll()
+
+        // 1. Live Cache Breakdown Card
+        val overviewCard = box().apply {
+            background = RadioGlass.card(c, colors, radiusDp = 18f)
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+        }
+        val overviewHeader = box(true)
+        overviewHeader.put(label("缓存占用概览", 15.5f, ink, weight = 600), 0, -2, 1f)
+        val totalSizeBadge = label("统计中…", 13f, tint, weight = 600, numeric = true).apply {
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            background = RadioGlass.badge(c, colors, accent = true)
+        }
+        overviewHeader.put(totalSizeBadge, -2)
+        overviewCard.put(overviewHeader, gap = 10)
+
+        val detailBox = box().apply {
+            background = RadioGlass.solid(
+                c,
+                if (dark) 0x16FFFFFF else 0x0A000000,
+                13f,
+                if (dark) 0x1EFFFFFF else 0x10000000,
+            )
+            setPadding(dp(13), dp(10), dp(13), dp(10))
+        }
+        val artistDetailTv = label("歌手曲库缓存：读取中…", 13f, ink, numeric = true)
+        val artistAgeTv = label("", 12f, muted, numeric = true)
+        val portraitDetailTv = label("歌手写真缓存：读取中…", 13f, ink, numeric = true)
+        val playlistDetailTv = label("云端歌单缓存：读取中…", 13f, ink, numeric = true)
+        detailBox.put(artistDetailTv, gap = 2)
+        detailBox.put(artistAgeTv, gap = 8)
+        detailBox.put(portraitDetailTv, gap = 6)
+        detailBox.put(playlistDetailTv)
+        overviewCard.put(detailBox, gap = 10)
+
+        overviewCard.put(
+            label("清理缓存仅移除临时曲库、写真链接与歌单快照，不会删除电台配置、权重或本机有效收听记录。", 12f, muted),
+        )
+        b.put(overviewCard, gap = 12)
+
+        // 2. Cache TTL Settings Card
+        val ttlCard = box().apply {
+            background = RadioGlass.card(c, colors, radiusDp = 18f)
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+        }
+        val ttlHeader = box(true)
+        ttlHeader.put(label("曲库缓存有效期", 15.5f, ink, weight = 600), 0, -2, 1f)
+        val ttlBadge = label(formatCacheTtl(app.cacheTtlDays), 13f, tint, weight = 600, numeric = true).apply {
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            background = RadioGlass.badge(c, colors, accent = true)
+        }
+        ttlHeader.put(ttlBadge, -2)
+        ttlCard.put(ttlHeader, gap = 6)
+        ttlCard.put(
+            label("超过设定天数后，下次打开或播放电台会自动重新联网检查歌手新歌；选「永久」则仅手动刷新或清理时更新。", 12.5f, gray),
+            gap = 12,
+        )
+
+        val ttlOptions = listOf(1, 3, 7, 14, 30, 0)
+        val ttlChips = mutableListOf<Pair<Int, TextView>>()
+        fun updateTtlVisuals() {
+            ttlBadge.text = formatCacheTtl(app.cacheTtlDays)
+            for ((days, tv) in ttlChips) {
+                val active = app.cacheTtlDays == days
+                tv.setTextColor(if (active) tint else ink)
+                tv.background = RadioGlass.button(c, colors, accent = active, radiusDp = 13f)
+            }
+        }
+        for (rowItems in ttlOptions.chunked(3)) {
+            val row = box(true)
+            rowItems.forEachIndexed { idx, days ->
+                val tv = label(formatCacheTtl(days), 13.5f, ink, weight = 500, numeric = true).apply {
+                    gravity = Gravity.CENTER
+                    minimumHeight = dp(40)
+                    setPadding(dp(6), dp(7), dp(6), dp(7))
+                    RadioGlass.attachPressScale(this, 0.96f)
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener {
+                        it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        app.updateCacheTtlDays(days)
+                        updateTtlVisuals()
+                        app.toast("缓存有效期已设为 ${formatCacheTtl(days)}")
+                    }
+                }
+                ttlChips += days to tv
+                row.addView(
+                    tv,
+                    LinearLayout.LayoutParams(0, -2, 1f).apply {
+                        if (idx > 0) marginStart = dp(7)
+                    },
+                )
+            }
+            ttlCard.put(row, gap = if (rowItems == ttlOptions.chunked(3).last()) 0 else 7)
+        }
+        updateTtlVisuals()
+        b.put(ttlCard, gap = 12)
+
+        // 3. Selective & Full Cache Clearing Card
+        fun reloadCacheStats() {
+            app.inspectCacheAsync { stats ->
+                if (gone || page != "cache") return@inspectCacheAsync
+                totalSizeBadge.text = "${formatByteSize(stats.totalBytes)} · ${stats.totalFiles} 项"
+                artistDetailTv.text = "歌手曲库：${stats.artistFiles} 位歌手（${stats.deepArtistFiles} 位已深度搜全）· 共 ${stats.totalCatalogTracks} 首 · ${formatByteSize(stats.artistBytes)}"
+                artistAgeTv.text = if (stats.artistFiles > 0) {
+                    "最近更新：${formatCacheAge(stats.newestArtistUpdatedAt)} · 最早缓存：${formatCacheAge(stats.oldestArtistUpdatedAt)}"
+                } else {
+                    "尚未缓存线上曲库，打开电台点击「立即搜全曲库」或播放后自动写入"
+                }
+                portraitDetailTv.text = "歌手写真：${stats.portraitFiles} 条官方头像缓存 · ${formatByteSize(stats.portraitBytes)}（另含内存图片）"
+                playlistDetailTv.text = "云端歌单：${stats.playlistFiles} 张官方/订阅歌单快照 · ${formatByteSize(stats.playlistBytes)}"
+            }
+        }
+        cacheRefreshFn = ::reloadCacheStats
+
+        fun confirmClear(
+            anchor: View,
+            title: String,
+            message: String,
+            scope: CacheClearScope,
+            doneLabel: String,
+        ) {
+            RadioDialogMotion.from(anchor) {
+                RadioDialogs.showConfirmBubble(
+                    context = c,
+                    title = title,
+                    message = message,
+                    confirmLabel = "确认清理",
+                    destructive = true,
+                    backdropWindow = currentWindow(),
+                    track = ::trackDialog,
+                ) {
+                    app.clearCache(scope) { count ->
+                        app.toast(if (count > 0) "$doneLabel（已清理 $count 项）" else "$doneLabel")
+                        reloadCacheStats()
+                    }
+                }
+            }
+        }
+
+        b.put(label("分项清理", 13.5f, gray, weight = 600), gap = 8)
+        b.put(
+            menuCardRow("清理歌手曲库缓存", "移除已拉取的线上目录与深度专辑索引，下次播放或同步重新获取", "清理") { anchor ->
+                confirmClear(
+                    anchor,
+                    "清理歌手曲库缓存",
+                    "将删除所有已缓存的歌手线上歌曲目录（不影响资料库歌曲与电台配置）。下次播放或手动搜全时会重新联网拉取最新曲库。",
+                    CacheClearScope.CATALOG_ONLY,
+                    "已清理歌手曲库缓存",
+                )
+            },
+            gap = 8,
+        )
+        b.put(
+            menuCardRow("清理歌手写真与图片缓存", "清空本地写真链接缓存与内存封面图，下次自动重新拉取最新写真", "清理") { anchor ->
+                confirmClear(
+                    anchor,
+                    "清理写真与图片缓存",
+                    "将清空歌手官方写真链接缓存及内存封面图，下次进入电台列表时自动重新获取。",
+                    CacheClearScope.PORTRAITS_ONLY,
+                    "已清理写真与图片缓存",
+                )
+            },
+            gap = 8,
+        )
+        b.put(
+            menuCardRow("清理云端歌单缓存", "移除订阅与官方歌单的本地曲目快照", "清理") { anchor ->
+                confirmClear(
+                    anchor,
+                    "清理云端歌单缓存",
+                    "将清空 Apple Music 官方与订阅歌单的本地缓存，下次点开歌单时重新加载。",
+                    CacheClearScope.PLAYLISTS_ONLY,
+                    "已清理云端歌单缓存",
+                )
+            },
+            gap = 12,
+        )
+        b.put(
+            glassBtn("清理全部缓存", destructive = true) { anchor ->
+                confirmClear(
+                    anchor,
+                    "清理全部缓存",
+                    "将一次性清空歌手曲库、写真图片与云端歌单缓存。你的电台配置、权重设置与本机收听记录不受影响。",
+                    CacheClearScope.ALL,
+                    "已清理全部缓存",
+                )
+            },
+            gap = 8,
+        )
+
+        reloadCacheStats()
     }
 
     fun versions() {
@@ -853,15 +1326,7 @@ internal class Panel(
                     }
                 }
                 "pickerList" -> {
-                    val p = app.playlists.find { it.id == syncPid } ?: return@top
-                    if (checkIds.isEmpty()) {
-                        group.links.remove(syncPid)
-                    } else {
-                        group.links[syncPid] = Follow(syncPid, p.title, followAll, checkIds.toMutableSet(), checkIds.toMutableSet())
-                        group.removed.removeAll(checkIds)
-                    }
-                    tab = 1
-                    go("pick")
+                    commitPickerList()
                 }
                 else -> back()
             }
@@ -977,7 +1442,23 @@ internal class Panel(
                 }
             }
             rebuildThresholdChips()
-            plCard.put(chipsHost)
+            plCard.put(chipsHost, gap = 8)
+            val followSwitch = AnimatedGlassSwitchRow(
+                context = c,
+                title = "跟随此歌单自动同步",
+                subtitle = "关闭时仅一次性导入勾选歌手，不绑定歌单",
+                initialChecked = followAll,
+            ) { on ->
+                followAll = on
+                if (on) {
+                    checkIds.addAll(subRows.map { it.aid })
+                    refreshResults()
+                } else {
+                    updateCount()
+                }
+            }
+            pickerFollowSwitch = followSwitch
+            plCard.put(followSwitch)
             root.put(plCard, gap = 8)
         }
 
@@ -1024,15 +1505,7 @@ internal class Panel(
             when (page) {
                 "pick" -> if (newGroup) commit() else go("edit")
                 "pickerList" -> {
-                    val p = app.playlists.find { it.id == syncPid } ?: return@primaryBtn
-                    if (checkIds.isEmpty()) {
-                        group.links.remove(syncPid)
-                    } else {
-                        group.links[syncPid] = Follow(syncPid, p.title, followAll, checkIds.toMutableSet(), checkIds.toMutableSet())
-                        group.removed.removeAll(checkIds)
-                    }
-                    tab = 1
-                    go("pick")
+                    commitPickerList()
                 }
                 "weight" -> if (selected.isNotEmpty()) adjust(selected.toSet(), anchor) else go("edit")
                 else -> back()
@@ -1148,7 +1621,6 @@ internal class Panel(
     fun bulk(all: Boolean) {
         val before = group.members()
         for (a in showing) choose(a, all || !picked(a.id, before))
-        if (page == "pickerList") followAll = all && threshold == 1 && q.isEmpty()
         refreshResults()
     }
 
@@ -1163,7 +1635,10 @@ internal class Panel(
         val id = a.id
         val target = when (page) {
             "pickerList" -> {
-                followAll = false
+                if (followAll && !on) {
+                    followAll = false
+                    pickerFollowSwitch?.setChecked(false, animated = true)
+                }
                 checkIds
             }
             "weight" -> selected
@@ -1184,27 +1659,70 @@ internal class Panel(
         val size = group.members().size
         count?.text = when (page) {
             "pickerList" -> {
-                val base = if (followAll) "跟随歌单全部增删" else "只同步勾选的歌手 · 已选 ${checkIds.size} 位"
+                val base = if (followAll) "将绑定并跟随此歌单增删全部歌手" else "仅一次性勾选导入 · 已选 ${checkIds.size} 位"
                 if (app.sort == 3) "$base · 按本歌单最近加入歌曲排序" else base
             }
             "weight" -> "点右侧倍率徽章精调 · 勾选多位可批量设置"
             "blocks" -> "勾选屏蔽主唱 · 客串演唱保留  $catalogState"
             else -> when {
-                tab == 1 -> "点歌单挑选，点右侧全选并同步 · ${app.playlists.size} 张"
+                tab == 1 -> "点歌单自由挑人，点右侧导入或跟随 · ${app.playlists.size} 张"
                 app.loading -> "正在读取…"
                 catalogState.isNotEmpty() -> catalogState
                 else -> "显示 ${showing.size} 位 · 长按滑动连续选择"
             }
         }
         footer?.text = when (page) {
-            "pickerList" -> if (checkIds.isEmpty()) "移除该来源" else "加入 ${checkIds.size} 位歌手"
+            "pickerList" -> when {
+                followAll -> "跟随同步此歌单 · ${checkIds.size} 位歌手"
+                checkIds.isEmpty() -> "清空此歌单已选"
+                else -> "确认导入 ${checkIds.size} 位歌手"
+            }
             "weight" -> if (selected.isEmpty()) "完成调整" else "批量调整 ${selected.size} 位歌手"
             "blocks" -> "完成 · 已屏蔽 ${(if (globalMode) app.global else group.blocked).size} 位"
             else -> (if (newGroup) "创建电台" else "确认选择") + " · $size 位歌手"
         }
     }
 
-    fun openPlaylist(p: Playlist, all: Boolean) {
+    private fun commitPickerList() {
+        val p = app.playlists.find { it.id == syncPid } ?: return
+        group.applyPlaylistPick(
+            pid = syncPid,
+            title = p.title,
+            pickedIds = if (followAll) subRows.map { it.aid }.toSet() else checkIds.toSet(),
+            previousIds = initialCheckIds,
+            followPlaylist = followAll,
+        )
+        tab = 1
+        go("pick")
+    }
+
+    private fun showUnlinkPlaylistDialog(pid: String, title: String, anchor: View?, after: () -> Unit) {
+        RadioDialogMotion.from(anchor) {
+            RadioDialogs.showActionBubble(
+                context = c,
+                title = "管理同步歌单「$title」",
+                subtitle = "取消绑定后，此歌单后续增删曲目将不再影响电台成员",
+                items = listOf(
+                    RadioDialogs.ActionItem("✓", "解除绑定（保留已选歌手）", "转为普通手动歌手列表，不会丢掉歌手", emphasized = true) {
+                        group.unlinkPlaylist(pid, keepArtists = true)
+                        after()
+                    },
+                    RadioDialogs.ActionItem("✕", "解除绑定并移除这些歌手", "同时从电台移除该歌单导入的歌手", destructive = true) {
+                        group.unlinkPlaylist(pid, keepArtists = false)
+                        after()
+                    },
+                ),
+                backdropWindow = currentWindow(),
+                track = ::trackDialog,
+            )
+        }
+    }
+
+    fun openPlaylist(p: Playlist, all: Boolean, anchor: View? = null) {
+        if (all && group.links.containsKey(p.id)) {
+            showUnlinkPlaylistDialog(p.id, p.title, anchor) { refreshResults() }
+            return
+        }
         fun apply(t: List<Track>) {
             if (t.isEmpty()) {
                 app.toast("该歌单暂未读到歌曲")
@@ -1212,19 +1730,33 @@ internal class Panel(
             }
             val ids = t.map { it.aid }.toSet()
             if (all) {
-                if (group.links[p.id]?.all == true) {
-                    group.links.remove(p.id)
-                } else {
-                    group.links[p.id] = Follow(p.id, p.title, true, linkedSetOf(), ids.toMutableSet())
-                    group.removed.removeAll(ids)
+                RadioDialogMotion.from(anchor) {
+                    RadioDialogs.showActionBubble(
+                        context = c,
+                        title = p.title,
+                        subtitle = "共 ${ids.size} 位歌手，请选择导入方式",
+                        items = listOf(
+                            RadioDialogs.ActionItem("＋", "一次性导入全部 ${ids.size} 位歌手", "不绑定歌单，后续可自由增删歌手", emphasized = true) {
+                                ids.forEach { group.select(it, true) }
+                                refreshResults()
+                            },
+                            RadioDialogs.ActionItem("↻", "导入并跟随此歌单同步", "以后往该歌单加新歌手时自动加入电台") {
+                                group.applyPlaylistPick(p.id, p.title, ids, emptySet(), followPlaylist = true)
+                                refreshResults()
+                            },
+                        ),
+                        backdropWindow = currentWindow(),
+                        track = ::trackDialog,
+                    )
                 }
-                refreshResults()
             } else {
                 syncPid = p.id
                 subRows = t
                 threshold = 1
                 followAll = group.links[p.id]?.all == true
-                checkIds = LinkedHashSet(group.links[p.id]?.last.orEmpty() - group.removed)
+                val existingInGroup = group.members().intersect(ids)
+                checkIds = LinkedHashSet(existingInGroup)
+                initialCheckIds = existingInGroup
                 go("pickerList")
             }
         }
@@ -1256,9 +1788,9 @@ internal class Panel(
             for (p in orderedPlaylists) {
                 app.ensurePlaylistHydrated(p)
                 val link = group.links[p.id]
-                val syncedAll = link?.all == true
+                val isBound = link != null
                 val row = box(true).apply {
-                    background = RadioGlass.button(c, colors, accent = syncedAll, radiusDp = 15f)
+                    background = RadioGlass.button(c, colors, accent = isBound, radiusDp = 15f)
                     RadioGlass.attachPressScale(this, 0.985f)
                     setPadding(dp(10), dp(9), dp(10), dp(9))
                     minimumHeight = dp(66)
@@ -1277,24 +1809,31 @@ internal class Panel(
                 } else {
                     "$trackCount 首"
                 }
+                val plArtistIds = app.lists[p.id]?.map { it.aid }?.toSet().orEmpty()
+                val includedInGroup = if (plArtistIds.isNotEmpty()) group.members().count { it in plArtistIds } else 0
+                val extraLabel = when {
+                    isBound -> " · 已绑定同步"
+                    includedInGroup > 0 -> " · 已含 $includedInGroup 位"
+                    else -> ""
+                }
                 col.put(
                     label(
-                        countLabel + (link?.let { " · 已选 ${it.last.size} 位" } ?: ""),
+                        countLabel + extraLabel,
                         12.5f,
-                        if (syncedAll) tint else gray,
+                        if (isBound) tint else gray,
                         numeric = true,
                     ).apply { short() },
                 )
                 row.put(col, 0, -2, 1f)
                 row.put(
-                    glassBtn(if (syncedAll) "✓ 全部" else "全选", accent = syncedAll, compact = true) {
-                        openPlaylist(p, true)
-                    }.apply { minWidth = dp(62) },
+                    glassBtn(if (isBound) "✓ 已绑定" else "全选", accent = isBound, compact = true) { anchor ->
+                        openPlaylist(p, true, anchor)
+                    }.apply { minWidth = dp(64) },
                     -2,
                 )
                 row.setOnClickListener {
                     it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                    openPlaylist(p, false)
+                    openPlaylist(p, false, it)
                 }
                 b.put(row, gap = 7)
             }
@@ -1318,7 +1857,11 @@ internal class Panel(
             "blocks" -> app.people.values.toList()
             else -> when (tab) {
                 3 -> members.mapNotNull { app.people[it] }
-                2 -> app.people.values.filter { it.plays > 0 || app.songs[it.id].orEmpty().any { t -> t.id in app.played } }
+                2 -> app.people.values.filter {
+                    it.plays > 0 || app.songs[it.id].orEmpty().any { t ->
+                        t.plays > 0L || t.lastPlayed > 0L || t.likeState > 0 || app.heardStore.isHeard(t.id, t.canonicalKey)
+                    }
+                }
                 else -> artists(app.lib).map { a ->
                     val known = app.people[a.id]
                     if (known != null) a.copy(portrait = known.portrait, added = maxOf(a.added, known.added), plays = maxOf(a.plays, known.plays)) else a

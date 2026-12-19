@@ -26,6 +26,10 @@ internal class ArtManager {
 
     @Volatile private var closed = false
 
+    fun clearMemory() {
+        cache.evictAll()
+    }
+
     fun close() {
         closed = true
         tasks.shutdownNow()

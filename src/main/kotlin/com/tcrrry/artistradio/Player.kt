@@ -1,7 +1,10 @@
 package com.tcrrry.artistradio
 
 import android.content.ComponentName
+import android.media.MediaMetadata
 import android.media.browse.MediaBrowser
+import android.media.session.MediaController
+import android.media.session.PlaybackState
 import android.os.Handler
 import dev.amenhancer.plugin.api.PluginObservation
 import dev.amenhancer.plugin.api.PluginObserver
@@ -81,6 +84,13 @@ internal class Player(val app: ArtistRadio) {
     @Volatile private var service = WeakReference<Any>(null)
     @Volatile private var browser: MediaBrowser? = null
     @Volatile private var browserConnecting = false
+    @Volatile private var mediaController: MediaController? = null
+    @Volatile private var lastObservedPlaying = false
+    private var passiveSampleScheduled = false
+    private val trackerLock = Any()
+    private val listeningTracker = ListeningTracker { tid, key, _, nowMs ->
+        app.recordEffectiveListen(tid, key, nowMs)
+    }
     private val main = app.main
     @Volatile private var epoch = 0
     private var scheduler = Scheduler()
@@ -107,6 +117,146 @@ internal class Player(val app: ArtistRadio) {
     data class Item(val q: Long, val id: String)
     data class Snap(val now: Item, val items: List<Item>, val index: Int)
 
+    private val passiveTick = object : Runnable {
+        override fun run() {
+            if (app.stopped) return
+            sampleGlobalPlayback()
+            if (lastObservedPlaying) {
+                main.postDelayed(this, 2_500L)
+            }
+        }
+    }
+
+    private val mediaCallback = object : MediaController.Callback() {
+        override fun onPlaybackStateChanged(state: PlaybackState?) {
+            if (app.stopped) return
+            if (state?.state == PlaybackState.STATE_PLAYING) {
+                lastObservedPlaying = true
+            }
+            schedulePassiveSample(0L)
+        }
+
+        override fun onMetadataChanged(metadata: MediaMetadata?) {
+            if (app.stopped) return
+            schedulePassiveSample(120L)
+        }
+    }
+
+    private fun schedulePassiveSample(delayMs: Long) {
+        if (app.stopped) return
+        if (delayMs > 0L && passiveSampleScheduled) return
+        passiveSampleScheduled = true
+        main.postDelayed({
+            passiveSampleScheduled = false
+            if (app.stopped) return@postDelayed
+            sampleGlobalPlayback()
+            if (lastObservedPlaying) {
+                main.removeCallbacks(passiveTick)
+                main.postDelayed(passiveTick, 2_500L)
+            }
+        }, delayMs)
+    }
+
+    /**
+     * Global passive effective-listening sampler: observes ANY song played anywhere in Apple Music
+     * (albums, playlists, search, native stations, or Artist Radio) and commits only after genuine
+     * continuous listening (>= 30s or >= 40% for short tracks).
+     */
+    private fun sampleGlobalPlayback() {
+        if (app.stopped) return
+        owner({ ctrl ->
+            val s = findRunningService()
+            val facade = s?.let { fieldOrNull(it, "L") }
+            val queueItem = runCatching { api.getMethod("getCurrentItem").invoke(ctrl) }.getOrNull()
+            val mediaItem = queueItem?.let { call(it, "getItem") }
+            val qid = value(queueItem, "getPlaybackQueueId").toLongOrNull() ?: -1L
+            val tid = sequenceOf("getSubscriptionStoreId", "getPlaybackStoreId", "getId", "getReportingAdamId")
+                .map { value(mediaItem, it) }.firstOrNull(::valid)
+                ?: value(mediaItem, "getPersistentId").takeIf { it.isNotEmpty() && it != "0" }?.let { "l:$it" }.orEmpty()
+            var title = value(mediaItem, "getTitle")
+            var artist = value(mediaItem, "getArtistName").ifBlank { value(mediaItem, "getSubTitle") }
+            val isLive = (call(mediaItem, "isLiveRadio") == true) || (call(mediaItem, "isRadioEpisode") == true)
+            var posMs = (runCatching { api.getMethod("getCurrentPosition").invoke(ctrl) as? Number }.getOrNull()?.toLong() ?: 0L).coerceAtLeast(0L)
+            var durMs = (runCatching { api.getMethod("getDuration").invoke(ctrl) as? Number }.getOrNull()?.toLong()
+                ?: value(mediaItem, "getDuration").toLongOrNull()
+                ?: 0L).coerceAtLeast(0L)
+            val buffering = runCatching { api.getMethod("isBuffering").invoke(ctrl) == true }.getOrDefault(false)
+            val facadePlaying = facade?.let { call(it, "isPlaying") == true }
+            val mcState = mediaController?.playbackState
+            val sessionPlaying = mcState?.state == PlaybackState.STATE_PLAYING
+            val playing = facadePlaying ?: sessionPlaying
+
+            if (title.isEmpty() || artist.isEmpty()) {
+                val md = mediaController?.metadata
+                if (title.isEmpty()) title = md?.getString(MediaMetadata.METADATA_KEY_TITLE).orEmpty().trim()
+                if (artist.isEmpty()) artist = md?.getString(MediaMetadata.METADATA_KEY_ARTIST).orEmpty().trim()
+                if (durMs == 0L) durMs = (md?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L).coerceAtLeast(0L)
+                if (posMs == 0L && mcState != null) posMs = mcState.position.coerceAtLeast(0L)
+            }
+
+            val nowMs = System.currentTimeMillis()
+            val sample = PlaybackSample(
+                queueId = qid,
+                trackId = tid,
+                title = title,
+                artist = artist,
+                positionMs = posMs,
+                durationMs = durMs,
+                playing = playing,
+                buffering = buffering,
+                isLive = isLive,
+                nowMs = nowMs,
+            )
+            synchronized(trackerLock) {
+                listeningTracker.onSample(sample)
+            }
+            val active = playing && !isLive
+            lastObservedPlaying = active
+            if (active) {
+                main.post {
+                    if (!app.stopped && lastObservedPlaying) {
+                        main.removeCallbacks(passiveTick)
+                        main.postDelayed(passiveTick, 2_500L)
+                    }
+                }
+            }
+        }, fail = {
+            // Fallback: if service isn't reachable yet, sample from MediaController directly if connected.
+            val mc = mediaController ?: return@owner
+            val md = mc.metadata ?: return@owner
+            val st = mc.playbackState ?: return@owner
+            val title = md.getString(MediaMetadata.METADATA_KEY_TITLE).orEmpty().trim()
+            val artist = md.getString(MediaMetadata.METADATA_KEY_ARTIST).orEmpty().trim()
+            val mediaId = md.getString(MediaMetadata.METADATA_KEY_MEDIA_ID).orEmpty().trim()
+            val tid = if (valid(mediaId)) mediaId else ""
+            val playing = st.state == PlaybackState.STATE_PLAYING
+            val buffering = st.state == PlaybackState.STATE_BUFFERING
+            val durMs = md.getLong(MediaMetadata.METADATA_KEY_DURATION).coerceAtLeast(0L)
+            val posMs = st.position.coerceAtLeast(0L)
+            synchronized(trackerLock) {
+                listeningTracker.onSample(
+                    PlaybackSample(
+                        queueId = -1L,
+                        trackId = tid,
+                        title = title,
+                        artist = artist,
+                        positionMs = posMs,
+                        durationMs = durMs,
+                        playing = playing,
+                        buffering = buffering,
+                        isLive = false,
+                        nowMs = System.currentTimeMillis(),
+                    ),
+                )
+            }
+            lastObservedPlaying = playing
+            if (playing) {
+                main.removeCallbacks(passiveTick)
+                main.postDelayed(passiveTick, 2_500L)
+            }
+        })
+    }
+
     fun attach(reg: MutableList<PluginRegistration>) {
         val type = serviceType
         for (m in type.declaredMethods.filter { it.name == "onCreate" || it.name == "handleMessage" }) {
@@ -116,6 +266,7 @@ internal class Player(val app: ArtistRadio) {
                         service = WeakReference(c.receiver)
                         probeAccountContext(c.receiver)
                     }
+                    schedulePassiveSample(400L)
                 }
             })
         }
@@ -140,8 +291,11 @@ internal class Player(val app: ArtistRadio) {
                 }
             })
         }
-        // Grab already-running service (hot-enable case) or softly wake it on cold start.
-        findRunningService()?.let(::probeAccountContext)
+        // Grab already-running service (hot-enable case) and attach MediaBrowser for cold-start & global passive recording.
+        findRunningService()?.let {
+            probeAccountContext(it)
+            schedulePassiveSample(200L)
+        }
         main.post { if (!app.stopped) wakeService() }
     }
 
@@ -164,7 +318,6 @@ internal class Player(val app: ArtistRadio) {
      */
     private fun wakeService() {
         if (app.stopped) return
-        if (findRunningService() != null) return
         val existing = browser
         if (existing != null && (existing.isConnected || browserConnecting)) return
         disconnectBrowser()
@@ -177,6 +330,14 @@ internal class Player(val app: ArtistRadio) {
                     override fun onConnected() {
                         browserConnecting = false
                         findRunningService()?.let(::probeAccountContext)
+                        runCatching {
+                            val token = browser?.takeIf { it.isConnected }?.sessionToken ?: return@runCatching
+                            mediaController?.unregisterCallback(mediaCallback)
+                            val mc = MediaController(app.host.application, token)
+                            mc.registerCallback(mediaCallback, main)
+                            mediaController = mc
+                        }
+                        schedulePassiveSample(150L)
                     }
 
                     override fun onConnectionSuspended() {
@@ -200,6 +361,14 @@ internal class Player(val app: ArtistRadio) {
 
     private fun disconnectBrowser() {
         browserConnecting = false
+        lastObservedPlaying = false
+        main.removeCallbacks(passiveTick)
+        synchronized(trackerLock) { listeningTracker.resetSession() }
+        val mc = mediaController
+        mediaController = null
+        if (mc != null) {
+            runCatching { mc.unregisterCallback(mediaCallback) }
+        }
         val active = browser
         browser = null
         if (active != null) {
@@ -379,7 +548,8 @@ internal class Player(val app: ArtistRadio) {
         fun prepare() {
             if (epoch != ver) return
             val ids = g.active(app.global).shuffled()
-            val pick = ids.sortedByDescending { g.wt(it) }.take(4).mapNotNull { app.people[it] }
+            val expandCount = if (g.fresh >= 50 || g.freshMode != FreshMode.UNHEARD) 8 else 4
+            val pick = ids.sortedByDescending { g.wt(it) }.take(expandCount).mapNotNull { app.people[it] }
             var waiting = pick.size
             var sent = false
             fun begin(deadline: Boolean = false) {
@@ -393,15 +563,41 @@ internal class Player(val app: ArtistRadio) {
                 }
                 sent = true
                 scheduler = Scheduler()
-                val ts = scheduler.next(g, pools, app.played.keys, emptyList(), if (how == 5) 21 else 20)
+                val ctx = app.buildFamiliarityContext(g)
+                val ts = scheduler.next(
+                    g = g,
+                    pools = pools,
+                    known = app.heardStore.allIds(),
+                    queued = emptyList(),
+                    n = if (how == 5) 21 else 20,
+                    familiarity = ctx,
+                )
                 submit(g, ts, how, null)
             }
             pick.forEach { a -> app.expand(a) { waiting--; if (waiting == 0) begin() } }
-            main.postDelayed({ if (app.pools(g).isNotEmpty()) begin() }, 1600)
+            main.postDelayed({ if (app.pools(g).isNotEmpty()) begin() }, if (g.fresh >= 50) 2200 else 1600)
             main.postDelayed({ begin(true) }, 13000)
             if (waiting == 0) begin()
         }
-        if (g.links.isNotEmpty() && !app.loading) app.sync { prepare() } else prepare()
+        val startPrepare: () -> Unit = {
+            val proceed = {
+                app.preloadCachedCatalogs(g) {
+                    if (epoch == ver) prepare()
+                }
+            }
+            val refPid = g.freshPlaylistId.takeIf { g.freshMode == FreshMode.OUTSIDE_PLAYLIST && it.isNotBlank() }
+            if (refPid != null && app.lists[refPid].isNullOrEmpty()) {
+                val refPl = app.playlists.find { it.id == refPid }
+                if (refPl != null) {
+                    app.loadPlaylistTracks(refPl) { if (epoch == ver) proceed() }
+                } else {
+                    proceed()
+                }
+            } else {
+                proceed()
+            }
+        }
+        if ((g.links.isNotEmpty() || g.freshPlaylistId.isNotBlank()) && !app.loading) app.sync { startPrepare() } else startPrepare()
     }
 
     private fun submit(g: Group, ts: List<Track>, how: Int, old: Snap?, replaceFuture: Boolean = false) {
@@ -551,9 +747,9 @@ internal class Player(val app: ArtistRadio) {
         if (last != s.now.q) {
             last = s.now.q
             current = track
+            // Record anti-repeat spacing for this station only; true "heard" recording is
+            // handled strictly by ListeningTracker after >=30s / >=40% genuine listening.
             g.remember(track)
-            app.played[track.id] = System.currentTimeMillis()
-            while (app.played.size > 4000) app.played.remove(app.played.keys.first())
             app.save()
         }
         val tail = s.items.drop(s.index + 1)
@@ -569,10 +765,11 @@ internal class Player(val app: ArtistRadio) {
         val ts = scheduler.next(
             g = g,
             pools = pools,
-            known = app.played.keys,
+            known = app.heardStore.allIds(),
             queued = queued,
             n = (20 - queued.size).coerceAtLeast(1),
             currentTrack = current,
+            familiarity = app.buildFamiliarityContext(g),
         )
         submit(g, ts, if (editing) 3 else 2, s, editing)
     }

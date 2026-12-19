@@ -33,6 +33,8 @@ class ArtistRadio : AmppPlugin() {
     internal var refresh: (() -> Unit)? = null
     internal var onPortraitUpdated: (() -> Unit)? = null
     internal var onPlaylistUpdated: (() -> Unit)? = null
+    internal var onHeardUpdated: (() -> Unit)? = null
+    internal var onCatalogUpdated: (() -> Unit)? = null
 
     internal val groups = mutableListOf<Group>()
     internal val people = linkedMapOf<String, Artist>()
@@ -44,9 +46,11 @@ class ArtistRadio : AmppPlugin() {
     internal var lib = listOf<Track>()
     internal val lists = linkedMapOf<String, List<Track>>()
     internal val played = linkedMapOf<String, Long>()
+    internal val heardStore = HeardStore()
     internal var grid = false
     internal var sort = 0
     internal var playlistSort = PlaylistSortMode.FOLLOW_AM
+    internal var cacheTtlDays = 7
     internal var loading = false
     internal var status = "等待读取资料库"
     internal var stopped = false
@@ -57,6 +61,8 @@ class ArtistRadio : AmppPlugin() {
     private val fetching = ConcurrentHashMap.newKeySet<String>()
     private val deepPending = ConcurrentHashMap.newKeySet<String>()
     private val expanded = ConcurrentHashMap.newKeySet<String>()
+    private val deepCached = ConcurrentHashMap.newKeySet<String>()
+    private val catalogUpdatedAt = ConcurrentHashMap<String, Long>()
     private val portraitFetching = ConcurrentHashMap.newKeySet<String>()
     private val portraitTried = ConcurrentHashMap.newKeySet<String>()
     private val playlistHydrating = ConcurrentHashMap.newKeySet<String>()
@@ -64,10 +70,17 @@ class ArtistRadio : AmppPlugin() {
     private var portraitSaveScheduled = false
     private var portraitNotifyScheduled = false
     private var playlistNotifyScheduled = false
+    private var catalogNotifyScheduled = false
+    private var heardSaveScheduled = false
+    @Volatile private var heardDirty = false
 
     private fun stateFileFor(scope: String): File =
         if (scope == "default") File(host.dataDirectory, "stations.json")
         else File(host.dataDirectory, "stations_$scope.json")
+
+    private fun heardFileFor(scope: String): File =
+        if (scope == "default") File(host.dataDirectory, "heard.json")
+        else File(host.dataDirectory, "heard_$scope.json")
 
     override fun onLoad(context: PluginContext) {
         require(context.hostVersionCode == 1635L && context.hostPackageName == "com.apple.android.music")
@@ -84,6 +97,8 @@ class ArtistRadio : AmppPlugin() {
         people.clear()
         global.clear()
         played.clear()
+        heardStore.clear()
+        heardStore.loadFromFile(heardFileFor(accountScope))
         if (!file.exists()) return
         runCatching {
             val j = JSONObject(file.readText())
@@ -93,7 +108,10 @@ class ArtistRadio : AmppPlugin() {
             grid = j.optBoolean("grid", false)
             sort = j.optInt("sort", 0).coerceIn(0, 3)
             playlistSort = PlaylistSortMode.fromCode(j.optInt("plSort", PlaylistSortMode.FOLLOW_AM.code))
+            cacheTtlDays = j.optInt("cacheDays", 7).coerceIn(0, 365)
+            catalog.cacheTtlDays = cacheTtlDays
             j.optJSONObject("heard")?.let { h -> h.keys().forEach { played[it] = h.optLong(it) } }
+            if (played.isNotEmpty()) heardStore.importLegacyMap(played)
         }.onFailure {
             runCatching {
                 val backup = File(file.parentFile, file.name + ".corrupt.${System.currentTimeMillis()}")
@@ -102,12 +120,216 @@ class ArtistRadio : AmppPlugin() {
         }
     }
 
+    internal fun recordEffectiveListen(trackId: String, key: String, nowMs: Long = System.currentTimeMillis()) {
+        if (stopped) return
+        val entry = heardStore.record(trackId, key, nowMs) ?: return
+        if (entry.id.isNotEmpty()) {
+            played[entry.id] = nowMs
+            while (played.size > 4000) played.remove(played.keys.first())
+        }
+        heardDirty = true
+        scheduleHeardSave()
+        main.post {
+            if (!stopped) onHeardUpdated?.invoke()
+        }
+    }
+
+    private fun scheduleHeardSave() {
+        if (heardSaveScheduled || stopped) return
+        heardSaveScheduled = true
+        main.postDelayed({
+            heardSaveScheduled = false
+            if (stopped || !heardDirty) return@postDelayed
+            heardDirty = false
+            val target = heardFileFor(accountScope)
+            io.execute { heardStore.saveToFile(target) }
+        }, 1_200L)
+    }
+
+    internal fun buildFamiliarityContext(g: Group): FamiliarityContext {
+        val libIds = HashSet<String>(lib.size)
+        val libKeys = HashSet<String>(lib.size)
+        for (t in lib) {
+            libIds += t.id
+            if (t.canonicalKey.isNotEmpty()) libKeys += t.canonicalKey
+        }
+        val plIds = HashSet<String>()
+        val plKeys = HashSet<String>()
+        val refPid = g.freshPlaylistId.takeIf { it.isNotBlank() }
+        val targetPids = if (refPid != null) listOf(refPid) else g.links.keys.toList()
+        for (pid in targetPids) {
+            for (t in lists[pid].orEmpty()) {
+                plIds += t.id
+                if (t.canonicalKey.isNotEmpty()) plKeys += t.canonicalKey
+            }
+        }
+        return FamiliarityContext(
+            libraryIds = libIds,
+            libraryKeys = libKeys,
+            playlistIds = plIds,
+            playlistKeys = plKeys,
+            heardIds = heardStore.allIds(),
+            heardKeys = heardStore.allKeys(),
+            heardCountsById = heardStore.countsById(),
+            heardCountsByKey = heardStore.countsByKey(),
+            localRecorderSize = heardStore.size(),
+        )
+    }
+
+    /** Fast disk-only preload of previously cached catalog tracks for all active artists in a group. */
+    internal fun preloadCachedCatalogs(g: Group, onLoaded: (() -> Unit)? = null) {
+        if (stopped) return
+        val missing = g.active(global).mapNotNull { id ->
+            if (remote.containsKey(id) && catalogUpdatedAt.containsKey(id)) null else people[id]
+        }
+        if (missing.isEmpty()) {
+            onLoaded?.let { main.post { if (!stopped) it() } }
+            return
+        }
+        val expectedGen = accountGeneration
+        net.execute {
+            var loadedAny = false
+            for (a in missing) {
+                if (stopped || accountGeneration != expectedGen) return@execute
+                val cid = resolved[a.id] ?: if (valid(a.id)) a.id else continue
+                val entry = catalog.cachedEntry(cid)
+                if (entry != null && entry.tracks.isNotEmpty()) {
+                    remote.putIfAbsent(a.id, entry.tracks)
+                    catalogUpdatedAt[a.id] = entry.updatedAt
+                    if (entry.deep) {
+                        deepCached += a.id
+                        expanded += a.id
+                    }
+                    loadedAny = true
+                }
+            }
+            if (onLoaded != null || loadedAny) {
+                main.post { if (!stopped && accountGeneration == expectedGen) onLoaded?.invoke() }
+            }
+        }
+    }
+
+    internal fun updateCacheTtlDays(days: Int) {
+        cacheTtlDays = days.coerceIn(0, 365)
+        catalog.cacheTtlDays = cacheTtlDays
+        save()
+        scheduleCatalogUiRefresh()
+    }
+
+    internal fun groupCatalogSyncState(g: Group): GroupCatalogSyncState {
+        val active = g.active(global)
+        var cachedCount = 0
+        var deepCount = 0
+        var syncingCount = 0
+        val trackIds = HashSet<String>()
+        var oldest = Long.MAX_VALUE
+        for (id in active) {
+            val r = remote[id]
+            if (!r.isNullOrEmpty()) {
+                cachedCount++
+                for (t in r) trackIds += t.id
+            }
+            if (id in deepCached) deepCount++
+            if (id in fetching) syncingCount++
+            val ts = catalogUpdatedAt[id] ?: 0L
+            if (ts > 0L && ts < oldest) oldest = ts
+        }
+        return GroupCatalogSyncState(
+            totalArtists = active.size,
+            cachedArtists = cachedCount,
+            deepArtists = deepCount,
+            syncingArtists = syncingCount,
+            remoteTrackCount = trackIds.size,
+            oldestUpdatedAt = if (oldest == Long.MAX_VALUE) 0L else oldest,
+        )
+    }
+
+    internal fun syncGroupCatalog(g: Group, forceRefresh: Boolean = false) {
+        val active = g.active(global).mapNotNull { people[it] }
+        if (active.isEmpty()) {
+            toast("请先选择歌手")
+            return
+        }
+        val targets = if (forceRefresh) active else active.filter { it.id !in deepCached }
+        if (targets.isEmpty()) {
+            toast("当前电台的 ${active.size} 位歌手已完成深度曲库同步")
+            scheduleCatalogUiRefresh()
+            return
+        }
+        toast(if (forceRefresh) "正在强制刷新 ${targets.size} 位歌手全部曲库…" else "正在深度同步 ${targets.size} 位歌手全部专辑…")
+        for (a in targets) {
+            expand(a, deep = true, forceRefresh = forceRefresh)
+        }
+        scheduleCatalogUiRefresh()
+    }
+
+    internal fun inspectCacheAsync(onReady: (CacheStats) -> Unit) {
+        if (stopped) return
+        io.execute {
+            val stats = runCatching { catalog.inspectCache() }.getOrDefault(CacheStats())
+            main.post { if (!stopped) onReady(stats) }
+        }
+    }
+
+    internal fun clearCache(scope: CacheClearScope, onDone: (Int) -> Unit) {
+        if (stopped) return
+        io.execute {
+            val removed = runCatching {
+                when (scope) {
+                    CacheClearScope.CATALOG_ONLY -> catalog.clearArtistCatalogCache()
+                    CacheClearScope.PORTRAITS_ONLY -> catalog.clearPortraitCache()
+                    CacheClearScope.PLAYLISTS_ONLY -> catalog.clearPlaylistCache()
+                    CacheClearScope.ALL -> catalog.clearAllCache()
+                }
+            }.getOrDefault(0)
+            main.post {
+                if (stopped) return@post
+                if (scope == CacheClearScope.CATALOG_ONLY || scope == CacheClearScope.ALL) {
+                    remote.clear()
+                    expanded.clear()
+                    deepCached.clear()
+                    deepPending.clear()
+                    catalogUpdatedAt.clear()
+                }
+                if (scope == CacheClearScope.PORTRAITS_ONLY || scope == CacheClearScope.ALL) {
+                    portraitTried.clear()
+                    art.clearMemory()
+                    val keys = people.keys.toList()
+                    for (k in keys) {
+                        people[k]?.let { cur ->
+                            if (cur.portrait.isNotEmpty()) people[k] = cur.copy(portrait = "")
+                        }
+                    }
+                    save()
+                }
+                if (scope == CacheClearScope.PLAYLISTS_ONLY || scope == CacheClearScope.ALL) {
+                    val editorialIds = playlists.filter { it.globalId.startsWith("pl.") }.map { it.id }.toSet()
+                    playlistHydrated.removeAll(editorialIds)
+                    for (pid in editorialIds) lists.remove(pid)
+                }
+                scheduleCatalogUiRefresh()
+                refresh?.invoke()
+                onDone(removed)
+            }
+        }
+    }
+
+    internal fun libraryStatusLine(): String {
+        val base = if (loading) "正在同步资料库…" else status
+        val rec = heardStore.size()
+        return if (rec > 0) "$base · 本机记录 $rec 首" else base
+    }
+
     internal fun updateAccountContext(storefront: String, userToken: String) {
         val nextCountry = storefrontToCountry(storefront)
         catalog.country = nextCountry
         val nextScope = computeAccountScope(storefront, userToken)
         if (nextScope == accountScope) return
         save()
+        if (heardDirty) {
+            heardDirty = false
+            heardStore.saveToFile(heardFileFor(accountScope))
+        }
         accountScope = nextScope
         accountGeneration++
         player.stop()
@@ -118,7 +340,9 @@ class ArtistRadio : AmppPlugin() {
         lib = emptyList()
         resolved.clear()
         expanded.clear()
+        deepCached.clear()
         deepPending.clear()
+        catalogUpdatedAt.clear()
         portraitTried.clear()
         playlistHydrated.clear()
         playlistHydrating.clear()
@@ -137,6 +361,7 @@ class ArtistRadio : AmppPlugin() {
             .put("grid", grid)
             .put("sort", sort)
             .put("plSort", playlistSort.code)
+            .put("cacheDays", cacheTtlDays)
         val targetFile = stateFileFor(accountScope)
         val payload = j.toString()
         io.execute {
@@ -223,7 +448,7 @@ class ArtistRadio : AmppPlugin() {
         if (loading) return
         loading = true
         val expectedGen = accountGeneration
-        val linked = groups.flatMap { it.links.keys }.distinct()
+        val linked = (groups.flatMap { it.links.keys } + groups.mapNotNull { it.freshPlaylistId.takeIf(String::isNotBlank) }).distinct()
         worker.execute {
             val data = runCatching {
                 val t = library.songs()
@@ -455,47 +680,102 @@ class ArtistRadio : AmppPlugin() {
         }, 1800L)
     }
 
+    private fun scheduleCatalogUiRefresh() {
+        if (catalogNotifyScheduled || stopped) return
+        catalogNotifyScheduled = true
+        main.postDelayed({
+            catalogNotifyScheduled = false
+            if (!stopped) onCatalogUpdated?.invoke()
+        }, 200L)
+    }
+
     /**
-     * Expands an artist's catalog tracks (with 7-day disk cache).
+     * Expands an artist's catalog tracks (with configurable TTL disk cache).
      * Fixes the `warm()` race: if `deep = true` arrives while `deep = false` is in flight,
      * queues `deepPending` so album expansion runs right after the fast fetch finishes.
+     * Supports `forceRefresh = true` to bypass valid cache and pull fresh releases immediately.
      */
-    internal fun expand(a: Artist, deep: Boolean = false, done: ((Boolean) -> Unit)? = null) {
+    internal fun expand(
+        a: Artist,
+        deep: Boolean = false,
+        forceRefresh: Boolean = false,
+        done: ((Boolean) -> Unit)? = null,
+    ) {
         val key = a.id
         if (deep) deepPending += key
         if (!fetching.add(key)) {
             done?.invoke(false)
             return
         }
+        if (forceRefresh) {
+            expanded.remove(key)
+            deepCached.remove(key)
+            catalogUpdatedAt.remove(key)
+        }
+        scheduleCatalogUiRefresh()
         val expectedGen = accountGeneration
         net.execute {
             var ok = false
             try {
                 val id = resolved[key] ?: catalog.resolve(a) ?: return@execute
                 resolved[key] = id
-                var rows = remote[key] ?: catalog.cached(id)
-                if (rows.isEmpty()) rows = catalog.songs(id)
-                fun publish() {
+                var rows: List<Track> = emptyList()
+                var diskEntry: CachedCatalog? = null
+                if (forceRefresh) {
+                    catalog.deleteArtistCache(id)
+                } else {
+                    diskEntry = catalog.cachedEntry(id)
+                    if (diskEntry != null) {
+                        rows = diskEntry.tracks
+                        catalogUpdatedAt[key] = diskEntry.updatedAt
+                        if (diskEntry.deep) {
+                            deepCached += key
+                            expanded += key
+                        }
+                    } else {
+                        rows = remote[key].orEmpty()
+                    }
+                }
+                fun publish(persistDisk: Boolean, isDeep: Boolean) {
                     val copy = rows.distinctBy { it.id }
                     if (accountGeneration != expectedGen) return
                     remote[key] = copy
-                    catalog.save(id, copy)
+                    if (persistDisk && copy.isNotEmpty()) {
+                        val now = System.currentTimeMillis()
+                        catalogUpdatedAt[key] = now
+                        catalog.save(id, copy, deep = isDeep, nowMs = now)
+                    }
+                    if (isDeep) deepCached += key
                     main.post {
-                        if (!stopped && accountGeneration == expectedGen && copy.isNotEmpty()) {
-                            register(a.copy(art = copy.first().art))
+                        if (!stopped && accountGeneration == expectedGen) {
+                            if (copy.isNotEmpty()) register(a.copy(art = copy.first().art))
+                            scheduleCatalogUiRefresh()
                         }
                     }
                 }
-                publish()
+                val fetchedInitial = rows.isEmpty()
+                if (fetchedInitial) {
+                    rows = catalog.songs(id)
+                }
+                publish(persistDisk = fetchedInitial || forceRefresh, isDeep = diskEntry?.deep == true && !forceRefresh)
                 ensurePortrait(a)
-                val shouldDeep = (deep || deepPending.remove(key)) && expanded.add(key)
+                val shouldDeep = (deep || deepPending.remove(key)) && (forceRefresh || key !in deepCached) && expanded.add(key)
                 if (shouldDeep) {
                     val albums = catalog.albums(id).shuffled()
+                    var completedAll = true
                     for (chunk in albums.chunked(6)) {
-                        if (stopped || accountGeneration != expectedGen || Thread.currentThread().isInterrupted) break
+                        if (stopped || accountGeneration != expectedGen || Thread.currentThread().isInterrupted) {
+                            completedAll = false
+                            break
+                        }
                         Thread.sleep(1200)
                         rows = (rows + catalog.albumSongs(chunk)).distinctBy { it.id }
-                        publish()
+                        publish(persistDisk = true, isDeep = false)
+                    }
+                    if (completedAll && !stopped && accountGeneration == expectedGen) {
+                        publish(persistDisk = true, isDeep = true)
+                    } else {
+                        expanded.remove(key)
                     }
                 }
                 ok = true
@@ -504,7 +784,12 @@ class ArtistRadio : AmppPlugin() {
             } finally {
                 deepPending.remove(key)
                 fetching.remove(key)
-                main.post { if (!stopped) done?.invoke(ok) }
+                main.post {
+                    if (!stopped) {
+                        scheduleCatalogUiRefresh()
+                        done?.invoke(ok)
+                    }
+                }
             }
         }
     }
@@ -532,6 +817,10 @@ class ArtistRadio : AmppPlugin() {
     override fun onStop() {
         if (stopped) return
         save()
+        if (heardDirty) {
+            heardDirty = false
+            heardStore.saveToFile(heardFileFor(accountScope))
+        }
         stopped = true
         player.close()
         home?.close()
@@ -541,6 +830,8 @@ class ArtistRadio : AmppPlugin() {
         refresh = null
         onPortraitUpdated = null
         onPlaylistUpdated = null
+        onHeardUpdated = null
+        onCatalogUpdated = null
         worker.shutdownNow()
         net.shutdownNow()
         portraitNet.shutdownNow()
