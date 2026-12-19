@@ -4,8 +4,8 @@
   "id": "com.tcrrry.artistradio",
   "name": "Tcrrry 歌手电台",
   "author": "Tcrrry",
-  "versionName": "1.0.0",
-  "versionCode": 100,
+  "versionName": "1.0.1",
+  "versionCode": 101,
   "entryClass": "com.tcrrry.artistradio.ArtistRadio",
   "minAndroidApi": 31,
   "description": "Apple Music 7.1.0（1635）自定义歌手电台插件：支持资料库与歌单同步选人、歌手官方写真封面、对数刻度权重调节、新鲜度探索、作品版本筛选与连续自动补歌。"

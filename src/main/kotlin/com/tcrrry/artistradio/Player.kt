@@ -1,5 +1,7 @@
 package com.tcrrry.artistradio
 
+import android.content.ComponentName
+import android.media.browse.MediaBrowser
 import android.os.Handler
 import dev.amenhancer.plugin.api.PluginObservation
 import dev.amenhancer.plugin.api.PluginObserver
@@ -11,6 +13,39 @@ internal data class QueueIdCollection(
     val confirmedIds: List<Long>,
     val idsPending: Boolean,
 )
+
+/**
+ * When the user chooses "Play Next" (3) or "Play Last" (2) while Apple Music's queue is empty,
+ * fall back cleanly to immediate playback (5) instead of rejecting the request.
+ */
+internal fun resolveEffectiveInsertionMode(requestedHow: Int, hasCurrentItem: Boolean): Int =
+    if (requestedHow == 5 || !hasCurrentItem) 5 else requestedHow
+
+/**
+ * Pure JVM-testable asynchronous retry loop used while cold-booting `MediaPlaybackService`
+ * via `MediaBrowser` before submitting a station queue.
+ */
+internal fun retryAsyncUntilReady(
+    maxAttempts: Int,
+    delayMs: Long,
+    isActive: () -> Boolean,
+    attemptOnce: (onNotReady: () -> Unit) -> Unit,
+    scheduleNext: (Long, () -> Unit) -> Unit,
+    onTimeout: () -> Unit,
+    attempt: Int = 0,
+) {
+    if (!isActive()) return
+    attemptOnce {
+        if (!isActive()) return@attemptOnce
+        if (attempt + 1 >= maxAttempts) {
+            onTimeout()
+        } else {
+            scheduleNext(delayMs) {
+                retryAsyncUntilReady(maxAttempts, delayMs, isActive, attemptOnce, scheduleNext, onTimeout, attempt + 1)
+            }
+        }
+    }
+}
 
 /**
  * Pure JVM-testable before/after set-difference queue ID collector.
@@ -37,10 +72,15 @@ internal fun collectNewQueueIds(
 
 internal class Player(val app: ArtistRadio) {
     private val loader get() = app.host.hostClassLoader
+    private val serviceName = "com.apple.android.music.player.MediaPlaybackService"
     private val pkg = "com.apple.android.music.playback."
+    private val serviceType by lazy { loader.loadClass(serviceName) }
+    private val localControllerType by lazy { loader.loadClass(pkg + "controller.LocalMediaPlayerController") }
     private val api by lazy { loader.loadClass(pkg + "controller.MediaPlayerController") }
     private val provider by lazy { loader.loadClass(pkg + "queue.PlaybackQueueItemProvider") }
     @Volatile private var service = WeakReference<Any>(null)
+    @Volatile private var browser: MediaBrowser? = null
+    @Volatile private var browserConnecting = false
     private val main = app.main
     @Volatile private var epoch = 0
     private var scheduler = Scheduler()
@@ -68,7 +108,7 @@ internal class Player(val app: ArtistRadio) {
     data class Snap(val now: Item, val items: List<Item>, val index: Int)
 
     fun attach(reg: MutableList<PluginRegistration>) {
-        val type = loader.loadClass("com.apple.android.music.player.MediaPlaybackService")
+        val type = serviceType
         for (m in type.declaredMethods.filter { it.name == "onCreate" || it.name == "handleMessage" }) {
             reg += app.host.hooks.observe(m, object : PluginObserver {
                 override fun after(c: PluginObservation) {
@@ -80,8 +120,17 @@ internal class Player(val app: ArtistRadio) {
             })
         }
         runCatching {
-            val m = loader.loadClass(pkg + "controller.LocalMediaPlayerController")
-                .getDeclaredMethod("setContinuousPlaybackState", java.lang.Boolean.TYPE)
+            val onDestroy = type.getDeclaredMethod("onDestroy")
+            reg += app.host.hooks.observe(onDestroy, object : PluginObserver {
+                override fun after(c: PluginObservation) {
+                    if (service.get() === c.receiver) {
+                        service = WeakReference(null)
+                    }
+                }
+            })
+        }
+        runCatching {
+            val m = localControllerType.getDeclaredMethod("setContinuousPlaybackState", java.lang.Boolean.TYPE)
             reg += app.host.hooks.observe(m, object : PluginObserver {
                 override fun before(c: PluginObservation) {
                     if (!autoWrite) {
@@ -90,6 +139,71 @@ internal class Player(val app: ArtistRadio) {
                     }
                 }
             })
+        }
+        // Grab already-running service (hot-enable case) or softly wake it on cold start.
+        findRunningService()?.let(::probeAccountContext)
+        main.post { if (!app.stopped) wakeService() }
+    }
+
+    private fun findRunningService(): Any? {
+        service.get()?.let { return it }
+        return runCatching {
+            val thread = Class.forName("android.app.ActivityThread")
+            val current = thread.getDeclaredMethod("currentActivityThread").apply { isAccessible = true }.invoke(null) ?: return null
+            val services = thread.getDeclaredField("mServices").apply { isAccessible = true }.get(current) as? Map<*, *> ?: return null
+            services.values.firstOrNull { serviceType.isInstance(it) }?.also { found ->
+                service = WeakReference(found)
+            }
+        }.getOrNull()
+    }
+
+    /**
+     * Connects an Android `MediaBrowser` to Apple Music's `MediaPlaybackService` so tapping
+     * a station immediately after cold-launching Apple Music boots the playback service cleanly
+     * without requiring the user to manually play a song first.
+     */
+    private fun wakeService() {
+        if (app.stopped) return
+        if (findRunningService() != null) return
+        val existing = browser
+        if (existing != null && (existing.isConnected || browserConnecting)) return
+        disconnectBrowser()
+        browserConnecting = true
+        runCatching {
+            val connection = MediaBrowser(
+                app.host.application,
+                ComponentName(app.host.hostPackageName, serviceName),
+                object : MediaBrowser.ConnectionCallback() {
+                    override fun onConnected() {
+                        browserConnecting = false
+                        findRunningService()?.let(::probeAccountContext)
+                    }
+
+                    override fun onConnectionSuspended() {
+                        browserConnecting = false
+                    }
+
+                    override fun onConnectionFailed() {
+                        browserConnecting = false
+                        browser = null
+                    }
+                },
+                null,
+            )
+            browser = connection
+            connection.connect()
+        }.onFailure {
+            browserConnecting = false
+            browser = null
+        }
+    }
+
+    private fun disconnectBrowser() {
+        browserConnecting = false
+        val active = browser
+        browser = null
+        if (active != null) {
+            runCatching { active.disconnect() }
         }
     }
 
@@ -113,13 +227,13 @@ internal class Player(val app: ArtistRadio) {
         runCatching { o.javaClass.getDeclaredField(k).apply { isAccessible = true }.get(o) }.getOrNull()
 
     private fun owner(task: (Any) -> Unit, fail: () -> Unit = {}) {
-        val s = service.get() ?: return fail()
+        val s = findRunningService() ?: return fail()
         val h = runCatching { field(s, "x") as Handler }.getOrNull() ?: return fail()
         if (!h.post {
                 runCatching {
                     val manager = fieldOrNull(s, "M") ?: fieldOrNull(s, "Q") ?: fieldOrNull(s, "P") ?: error("No manager")
                     val ctrl = field(manager, "h")
-                    require(loader.loadClass(pkg + "controller.LocalMediaPlayerController").isInstance(ctrl))
+                    require(localControllerType.isInstance(ctrl))
                     task(ctrl)
                 }.onFailure { main.post { fail() } }
             }
@@ -128,8 +242,48 @@ internal class Player(val app: ArtistRadio) {
         }
     }
 
+    /**
+     * Resolves `LocalMediaPlayerController` on the service's owner thread, waking
+     * `MediaPlaybackService` via `MediaBrowser` and retrying briefly on cold start.
+     */
+    private fun ownerReadyForLaunch(ver: Int, task: (Any) -> Unit, fail: () -> Unit) {
+        wakeService()
+        retryAsyncUntilReady(
+            maxAttempts = 24,
+            delayMs = 150L,
+            isActive = { !app.stopped && epoch == ver },
+            attemptOnce = { onNotReady ->
+                val s = findRunningService()
+                val h = s?.let { runCatching { field(it, "x") as Handler }.getOrNull() }
+                if (s == null || h == null) {
+                    wakeService()
+                    onNotReady()
+                    return@retryAsyncUntilReady
+                }
+                val posted = h.post {
+                    if (app.stopped || epoch != ver) return@post
+                    val ctrl = runCatching {
+                        val manager = fieldOrNull(s, "M") ?: fieldOrNull(s, "Q") ?: fieldOrNull(s, "P") ?: return@runCatching null
+                        val c = fieldOrNull(manager, "h") ?: return@runCatching null
+                        if (localControllerType.isInstance(c)) c else null
+                    }.getOrNull()
+                    if (ctrl == null) {
+                        main.post { onNotReady() }
+                        return@post
+                    }
+                    runCatching { task(ctrl) }.onFailure { main.post { fail() } }
+                }
+                if (!posted) {
+                    onNotReady()
+                }
+            },
+            scheduleNext = { delay, next -> main.postDelayed(next, delay) },
+            onTimeout = fail,
+        )
+    }
+
     private fun ownerHandler(): Handler? {
-        val s = service.get() ?: return null
+        val s = findRunningService() ?: return null
         return runCatching { field(s, "x") as Handler }.getOrNull()
     }
 
@@ -140,8 +294,9 @@ internal class Player(val app: ArtistRadio) {
 
     private fun snapshot(ctrl: Any): Snap {
         val now = item(api.getMethod("getCurrentItem").invoke(ctrl))
-        val items = (api.getMethod("getAllQueueItems").invoke(ctrl) as List<*>).map(::item)
-        return Snap(now, items, items.indexOfFirst { it.q == now.q })
+        val items = (api.getMethod("getAllQueueItems").invoke(ctrl) as? List<*>).orEmpty().map(::item)
+        val index = if (now.q < 0L) -1 else items.indexOfFirst { it.q == now.q }
+        return Snap(now, items, index)
     }
 
     private fun auto(ctrl: Any, on: Boolean) {
@@ -159,7 +314,7 @@ internal class Player(val app: ArtistRadio) {
         b.getMethod("startItemIndex", Integer.TYPE).invoke(obj, 0)
         val p = b.getMethod("build").invoke(obj)
         if (how == 5) {
-            val state = api.getMethod("getContinuousPlaybackState").invoke(ctrl) as Int
+            val state = runCatching { api.getMethod("getContinuousPlaybackState").invoke(ctrl) as? Int }.getOrNull()
             val on = runCatching {
                 loader.loadClass(pkg + "model.ContinuousPlaybackState").getField("ON").getInt(null)
             }.getOrDefault(2)
@@ -208,7 +363,10 @@ internal class Player(val app: ArtistRadio) {
         }
     }
 
-    fun close() = stop()
+    fun close() {
+        stop()
+        main.post { disconnectBrowser() }
+    }
 
     fun launch(g: Group, how: Int = 5) {
         if (g.active(app.global).isEmpty()) return app.toast("请先选择未屏蔽的歌手")
@@ -254,76 +412,82 @@ internal class Player(val app: ArtistRadio) {
             if (epoch == ver) {
                 updating.set(false)
                 if (old == null) stop()
-                app.toast("队列已变化或播放服务未就绪，请先在 AM 播放一首歌")
+                app.toast("播放服务启动超时或队列已变化，请重试")
             }
         }
-        owner({ ctrl ->
-            if (ver != epoch) return@owner
-            val before = snapshot(ctrl)
-            if (old != null) check(before.now == old.now && before.items == old.items)
-            if (how != 5) check(before.index >= 0)
-            if (ver != epoch) return@owner
+        val runOnController: (Any) -> Unit = { ctrl ->
+            if (ver == epoch) {
+                val before = snapshot(ctrl)
+                if (old != null) check(before.now == old.now && before.items == old.items)
+                val effectiveHow = resolveEffectiveInsertionMode(how, hasCurrentItem = before.index >= 0)
+                if (ver == epoch) {
+                    val beforeIds = before.items.map { it.q }.filter { it >= 0L }.toSet()
+                    val targetSongIds = ts.map { it.id }.toSet()
+                    write(ctrl, ts, effectiveHow)
 
-            val beforeIds = before.items.map { it.q }.filter { it >= 0L }.toSet()
-            val targetSongIds = ts.map { it.id }.toSet()
-            write(ctrl, ts, how)
-
-            val removedOldIds = mutableSetOf<Long>()
-            if (replaceFuture && ver == epoch) {
-                val remove = api.getMethod("removeQueueItemWithId", java.lang.Long.TYPE)
-                for (i in before.items.drop(before.index + 1).asReversed()) {
-                    if (i.q in oldOwned && epoch == ver && item(api.getMethod("getCurrentItem").invoke(ctrl)) == before.now) {
-                        remove.invoke(ctrl, i.q)
-                        removedOldIds += i.q
+                    val removedOldIds = mutableSetOf<Long>()
+                    if (replaceFuture && ver == epoch) {
+                        val remove = api.getMethod("removeQueueItemWithId", java.lang.Long.TYPE)
+                        for (i in before.items.drop(before.index + 1).asReversed()) {
+                            if (i.q in oldOwned && epoch == ver && item(api.getMethod("getCurrentItem").invoke(ctrl)) == before.now) {
+                                remove.invoke(ctrl, i.q)
+                                removedOldIds += i.q
+                            }
+                        }
                     }
-                }
-            }
 
-            val h = ownerHandler()
-            val finishCommit: (QueueIdCollection) -> Unit = { collected ->
-                main.post {
-                    if (epoch != ver) return@post
-                    if (old == null) {
-                        hosts.clear()
-                        owned.clear()
-                        offered.clear()
-                        current = null
-                        last = -1L
-                        if (how != 5) hosts += beforeIds
-                        group = g
-                        app.toast("已送入 AM · ${ts.size} 首")
+                    val h = ownerHandler()
+                    val finishCommit: (QueueIdCollection) -> Unit = { collected ->
+                        main.post {
+                            if (epoch != ver) return@post
+                            if (old == null) {
+                                hosts.clear()
+                                owned.clear()
+                                offered.clear()
+                                current = null
+                                last = -1L
+                                if (effectiveHow != 5) hosts += beforeIds
+                                group = g
+                                app.toast("已送入 AM · ${ts.size} 首")
+                            } else {
+                                owned.removeAll(removedOldIds)
+                            }
+                            if (replaceFuture) editing = false
+                            offered.putAll(ts.associateBy { it.id })
+                            owned += collected.confirmedIds
+                            pendingBeforeIds = beforeIds + hosts
+                            pendingExpectedSongIds = if (collected.idsPending) targetSongIds else emptySet()
+                            pendingCount = if (collected.idsPending) (ts.size - collected.confirmedIds.size).coerceAtLeast(0) else 0
+                            main.removeCallbacks(tick)
+                            main.postDelayed(tick, 950)
+                            updating.set(false)
+                            if (old == null) warm(g)
+                        }
+                    }
+                    if (h != null) {
+                        collectNewQueueIds(
+                            expectedCount = ts.size,
+                            maxAttempts = 12,
+                            pollDelayMs = 60L,
+                            readNow = {
+                                if (ver != epoch) emptyList()
+                                else snapshot(ctrl).items.filter { it.q >= 0L && it.q !in beforeIds && it.id in targetSongIds }.map { it.q }
+                            },
+                            scheduleNext = { delayMs, block -> h.postDelayed(block, delayMs) },
+                            done = finishCommit,
+                        )
                     } else {
-                        owned.removeAll(removedOldIds)
+                        val nowFound = snapshot(ctrl).items.filter { it.q >= 0L && it.q !in beforeIds && it.id in targetSongIds }.map { it.q }
+                        finishCommit(QueueIdCollection(nowFound, nowFound.size < ts.size))
                     }
-                    if (replaceFuture) editing = false
-                    offered.putAll(ts.associateBy { it.id })
-                    owned += collected.confirmedIds
-                    pendingBeforeIds = beforeIds + hosts
-                    pendingExpectedSongIds = if (collected.idsPending) targetSongIds else emptySet()
-                    pendingCount = if (collected.idsPending) (ts.size - collected.confirmedIds.size).coerceAtLeast(0) else 0
-                    main.removeCallbacks(tick)
-                    main.postDelayed(tick, 950)
-                    updating.set(false)
-                    if (old == null) warm(g)
                 }
             }
-            if (h != null) {
-                collectNewQueueIds(
-                    expectedCount = ts.size,
-                    maxAttempts = 12,
-                    pollDelayMs = 60L,
-                    readNow = {
-                        if (ver != epoch) emptyList()
-                        else snapshot(ctrl).items.filter { it.q >= 0L && it.q !in beforeIds && it.id in targetSongIds }.map { it.q }
-                    },
-                    scheduleNext = { delayMs, block -> h.postDelayed(block, delayMs) },
-                    done = finishCommit,
-                )
-            } else {
-                val nowFound = snapshot(ctrl).items.filter { it.q >= 0L && it.q !in beforeIds && it.id in targetSongIds }.map { it.q }
-                finishCommit(QueueIdCollection(nowFound, nowFound.size < ts.size))
-            }
-        }, fail)
+        }
+        if (old == null) {
+            ownerReadyForLaunch(ver, runOnController, fail)
+        } else {
+            owner(runOnController, fail)
+        }
     }
 
     private fun warm(g: Group) {

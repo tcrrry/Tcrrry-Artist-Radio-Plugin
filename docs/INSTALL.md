@@ -1,6 +1,6 @@
 # 插件安装
 
-1. 下载 `Tcrrry-Artist-Radio-Plugin-1.0.0.zip`。
+1. 下载 `Tcrrry-Artist-Radio-Plugin-1.0.1.zip`。
 2. 在 AM++ 插件管理器导入该 ZIP 并启用。
 3. 自行完全退出并重新打开 Apple Music。
 4. 在「主页」标题栏右侧点击 **▶ 歌手电台** 即可建台并播放；也可在任意歌曲「更多（•••）」菜单顶部点击 **♫ 歌手电台** 进行快捷调整。

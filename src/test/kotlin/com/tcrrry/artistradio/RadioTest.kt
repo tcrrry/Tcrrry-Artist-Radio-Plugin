@@ -408,4 +408,66 @@ class RadioTest {
         val matchingDarkAlpha = RadioFrostedPalette.computeWashAlpha(darkSamples, dark = true)
         assertEquals(0.42f, matchingDarkAlpha, 0.001f)
     }
+
+    @Test fun emptyQueueInsertionModeFallsBackToImmediatePlay() {
+        assertEquals(5, resolveEffectiveInsertionMode(requestedHow = 5, hasCurrentItem = false))
+        assertEquals(5, resolveEffectiveInsertionMode(requestedHow = 3, hasCurrentItem = false))
+        assertEquals(5, resolveEffectiveInsertionMode(requestedHow = 2, hasCurrentItem = false))
+        assertEquals(3, resolveEffectiveInsertionMode(requestedHow = 3, hasCurrentItem = true))
+        assertEquals(2, resolveEffectiveInsertionMode(requestedHow = 2, hasCurrentItem = true))
+    }
+
+    @Test fun coldStartServiceRetrySucceedsCancelsAndTimesOutCleanly() {
+        // Succeeds on 3rd attempt
+        var tries = 0
+        var ready = false
+        var timedOut = false
+        retryAsyncUntilReady(
+            maxAttempts = 5,
+            delayMs = 100L,
+            isActive = { true },
+            attemptOnce = { onNotReady ->
+                tries++
+                if (tries >= 3) ready = true else onNotReady()
+            },
+            scheduleNext = { _, block -> block() },
+            onTimeout = { timedOut = true },
+        )
+        assertEquals(3, tries)
+        assertTrue(ready)
+        assertFalse(timedOut)
+
+        // Stops immediately if cancelled mid-retry
+        var cancelTries = 0
+        var active = true
+        var cancelTimedOut = false
+        retryAsyncUntilReady(
+            maxAttempts = 5,
+            delayMs = 100L,
+            isActive = { active },
+            attemptOnce = { onNotReady ->
+                cancelTries++
+                if (cancelTries == 2) active = false
+                onNotReady()
+            },
+            scheduleNext = { _, block -> block() },
+            onTimeout = { cancelTimedOut = true },
+        )
+        assertEquals(2, cancelTries)
+        assertFalse(cancelTimedOut)
+
+        // Calls onTimeout after maxAttempts
+        var timeoutTries = 0
+        var hitTimeout = false
+        retryAsyncUntilReady(
+            maxAttempts = 4,
+            delayMs = 100L,
+            isActive = { true },
+            attemptOnce = { onNotReady -> timeoutTries++; onNotReady() },
+            scheduleNext = { _, block -> block() },
+            onTimeout = { hitTimeout = true },
+        )
+        assertEquals(4, timeoutTries)
+        assertTrue(hitTimeout)
+    }
 }

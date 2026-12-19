@@ -1,18 +1,23 @@
 # Tcrrry 歌手电台
 
-当前正式版 **1.0.0**，适配 AM++ 1.7.5／Apple Music 7.1.0（1635），需要 Android 12（API 31）及以上。独立运行，**无需安装听歌日记或其他伴随插件，也无需填写任何账号凭据或 API Key**，在 AM++ 插件管理器导入即可使用。
+当前正式版 **1.0.1**，适配 AM++ 1.7.5／Apple Music 7.1.0（1635），需要 Android 12（API 31）及以上。独立运行，**无需安装听歌日记或其他伴随插件，也无需填写任何账号凭据或 API Key**，在 AM++ 插件管理器导入即可使用。
 
-[![下载歌手电台插件 ZIP](docs/images/downloads/plugin-zip-1.0.0.svg)](https://github.com/tcrrry/Tcrrry-Artist-Radio-Plugin/releases/download/plugin-v1.0.0/Tcrrry-Artist-Radio-Plugin-1.0.0.zip)
+[![下载歌手电台插件 ZIP](docs/images/downloads/plugin-zip-1.0.1.svg)](https://github.com/tcrrry/Tcrrry-Artist-Radio-Plugin/releases/download/plugin-v1.0.1/Tcrrry-Artist-Radio-Plugin-1.0.1.zip)
 
-[1.0.0 发布说明](docs/RELEASE-1.0.0.md) · [安装说明](docs/INSTALL.md) · [全部版本](https://github.com/tcrrry/Tcrrry-Artist-Radio-Plugin/releases)
+[1.0.1 发布说明](docs/RELEASE-1.0.1.md) · [安装说明](docs/INSTALL.md) · [全部版本](https://github.com/tcrrry/Tcrrry-Artist-Radio-Plugin/releases)
 
 选几位喜欢的歌手组成专属电台，点一次即可按你的口味连续播放并自动补歌；同时支持从个人歌单与 Apple Music 官方订阅歌单批量选人、同步歌单增删、展示歌手官方写真封面、精细调节每位歌手的出现倍率与探索新鲜度。
 
 ## 快速开始
 
-1. 在 AM++ 插件管理器导入 `Tcrrry-Artist-Radio-Plugin-1.0.0.zip` 并启用，随后完全退出并重新打开 Apple Music。
+1. 在 AM++ 插件管理器导入 `Tcrrry-Artist-Radio-Plugin-1.0.1.zip` 并启用，随后完全退出并重新打开 Apple Music。
 2. 在「主页」标题栏右侧点击 **▶ 歌手电台** 胶囊按钮（或在 AM++ 插件设置中进入），点击 **＋ 新建** 挑选歌手创建电台。
-3. 在任意歌曲的「更多（•••）」菜单顶部点击 **♫ 歌手电台**，可快捷把当前主唱加入其他电台、提高/降低出现频率或执行本台/全局屏蔽。
+3. 创建完成后直接点击电台卡片即可立即唤醒播放服务并开播（无需先在 Apple Music 里手动播放其他歌曲）；在任意歌曲的「更多（•••）」菜单顶部点击 **♫ 歌手电台**，也可快捷把当前主唱加入其他电台、调整频率或屏蔽。
+
+## 1.0.1 更新
+
+- **冷启动直启电台**：自动获取或通过 `MediaBrowser` 唤醒 Apple Music `MediaPlaybackService`，刚打开应用无需先播放其他歌曲即可直接点击电台开播。
+- **空队列智能回退与空值加固**：队列为空时点击「下一首开始 / 添加到队尾」自动转为直接起播，并完善冷启动空队列与服务销毁时的资源清理。
 
 ## 1.0.0 功能一览
 
@@ -25,7 +30,7 @@
 
 ## 安装与升级
 
-1. 点击上方绿色按钮下载 `Tcrrry-Artist-Radio-Plugin-1.0.0.zip`。
+1. 点击上方绿色按钮下载 `Tcrrry-Artist-Radio-Plugin-1.0.1.zip`。
 2. 打开 AM++ → 插件管理 → 导入本地插件 ZIP 并开启。
 3. 完全退出并重新打开 Apple Music 后生效。
 
@@ -44,4 +49,4 @@
 ./gradlew test pluginZip
 ```
 
-产物位于 `build/distributions/Tcrrry-Artist-Radio-Plugin-1.0.0.zip`，主 ZIP 不携带 SDK 或宿主代码。
+产物位于 `build/distributions/Tcrrry-Artist-Radio-Plugin-1.0.1.zip`，主 ZIP 不携带 SDK 或宿主代码。
